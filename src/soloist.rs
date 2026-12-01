@@ -15,7 +15,9 @@ pub struct ItemInfo {
     pub uri: String,
     pub title: String,
     pub artist: String,
+    pub artist_uri: String,
     pub album: String,
+    pub album_uri: String,
     pub duration_ms: u32,
     pub cover_url: String,
 }
@@ -33,7 +35,12 @@ impl ItemInfo {
                 .and_then(Value::as_array)
                 .map(|cs| cs.iter().filter_map(entity_name).collect::<Vec<_>>().join(", "))
                 .unwrap_or_default(),
+            artist_uri: decoration(dec, "creators", "")
+                .and_then(Value::as_array)
+                .and_then(|cs| cs.iter().find_map(entity_uri))
+                .unwrap_or_default(),
             album: decoration(dec, "parent", "entity").and_then(entity_name).unwrap_or_default(),
+            album_uri: decoration(dec, "parent", "entity").and_then(entity_uri).unwrap_or_default(),
             duration_ms: decoration(dec, "playback", "duration_ms").and_then(Value::as_u64).unwrap_or(0) as u32,
             cover_url: decoration(dec, "visual_identity", "cover")
                 .and_then(Value::as_array)
@@ -66,12 +73,15 @@ pub struct SoloistState {
     pub uri: String,
     pub title: String,
     pub artist: String,
+    pub artist_uri: String,
     pub album: String,
+    pub album_uri: String,
     pub cover_url: String,
     pub duration_ms: u32,
     pub shuffle: bool,
     pub repeat: String,
     pub upcoming: Vec<ItemInfo>,
+    pub has_previous: Option<bool>,
     pub position_ms: f64,
     pub position_ts: u64,
     pub speed: f64,
@@ -119,6 +129,12 @@ impl SoloistState {
             }
             "options_changed" => self.apply_options(&msg["options"]),
             "queue_changed" => {
+                self.has_previous = msg["previous"].as_array().map(|items| {
+                    items.iter().any(|e| {
+                        let uri = e["item"]["uri"].as_str().unwrap_or("");
+                        !uri.is_empty() && !uri.starts_with("spotify:meta:")
+                    })
+                });
                 self.upcoming = msg["upcoming"]
                     .as_array()
                     .map(|items| items.iter().filter_map(|e| ItemInfo::parse(&e["item"])).collect())
@@ -156,7 +172,9 @@ impl SoloistState {
         self.uri = info.uri;
         self.title = info.title;
         self.artist = info.artist;
+        self.artist_uri = info.artist_uri;
         self.album = info.album;
+        self.album_uri = info.album_uri;
         self.duration_ms = info.duration_ms;
         self.cover_url = info.cover_url;
     }
@@ -192,9 +210,23 @@ fn decoration<'a>(dec: &'a Value, group: &str, field: &str) -> Option<&'a Value>
     }
 }
 
+fn entity_uri(c: &Value) -> Option<String> {
+    c.get("entity")
+        .and_then(|e| e.get("uri"))
+        .or_else(|| c.get("uri"))
+        .and_then(Value::as_str)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+}
+
 fn entity_name(c: &Value) -> Option<String> {
     if let Some(s) = c.as_str() {
         return Some(s.to_string());
+    }
+    if let Some(e) = c.get("entity") {
+        if let Some(n) = entity_name(e) {
+            return Some(n);
+        }
     }
     c.get("name")
         .or_else(|| decoration(&c["decorations"], "identity", "name"))
@@ -325,6 +357,18 @@ impl Soloist {
 
     pub fn pause(&self) {
         self.send(command("pause"));
+    }
+
+    pub fn add_to_queue(&self, uri: &str) {
+        let mut msg = command("add_to_queue");
+        msg["uri"] = json!(uri);
+        self.send(msg);
+    }
+
+    pub fn request_queue(&self) {
+        let mut msg = command("get_queue");
+        msg["limit"] = json!(0);
+        self.send(msg);
     }
 
     pub fn skip_next(&self) {
@@ -561,6 +605,42 @@ mod tests {
         }));
         assert_eq!(st.upcoming.len(), 1);
         assert_eq!(st.upcoming[0].title, "Next");
+        assert_eq!(st.has_previous, Some(false));
+
+        st.apply(&json!({
+            "type": "queue_changed",
+            "previous": [{ "uid": "p", "source": "context", "item": { "uri": "spotify:meta:node_rules_placeholder" } }],
+            "upcoming": []
+        }));
+        assert_eq!(st.has_previous, Some(false));
+        st.apply(&json!({
+            "type": "queue_changed",
+            "previous": [{ "uid": "p", "source": "context", "item": { "uri": "spotify:track:prev" } }],
+            "upcoming": []
+        }));
+        assert_eq!(st.has_previous, Some(true));
+    }
+
+    #[test]
+    fn parses_entity_wrapped_creators_and_parent() {
+        let mut st = SoloistState::default();
+        st.apply(&json!({
+            "type": "track_changed",
+            "item": {
+                "uri": "spotify:track:t",
+                "decorations": {
+                    "identity": { "name": "T" },
+                    "creators": [{ "entity": { "uri": "spotify:artist:a", "entity_type": "artist",
+                        "decorations": { "identity": { "name": "Los del Fuego" } } } }],
+                    "parent": { "entity": { "uri": "spotify:album:b", "entity_type": "album",
+                        "decorations": { "identity": { "name": "Disco" } } } }
+                }
+            }
+        }));
+        assert_eq!(st.artist, "Los del Fuego");
+        assert_eq!(st.artist_uri, "spotify:artist:a");
+        assert_eq!(st.album, "Disco");
+        assert_eq!(st.album_uri, "spotify:album:b");
     }
 
     #[test]

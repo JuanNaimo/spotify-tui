@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::player::PlayerManager;
-use crate::api::{AlbumHit, ArtistHit, ArtistPage, ArtistResult, SearchResult, SearchResults, SpotifyClient, TrackHit};
+use crate::api::{AlbumHit, ArtistHit, ArtistPage, ArtistResult, SearchResult, SearchResults, ShowHit, SpotifyClient, TrackHit};
 use anyhow::Result;
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
@@ -18,7 +18,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use crate::pixelart::{self, PixelArt, PixelArtWidget};
 use crate::lyrics::{self, LyricsResult};
-use crate::library::{self, PlaylistSummary, PlaylistsResult, TrackList, TrackListResult};
+use crate::library::{self, PlaylistSummary, PlaylistsResult, RadioResult, TrackList, TrackListResult};
 use std::collections::HashMap;
 
 /// Guard para modo raw que restaura la terminal en caídas
@@ -65,6 +65,7 @@ pub enum Tab {
     Search,
     Playlists,
     Liked,
+    Queue,
     NowPlaying,
 }
 
@@ -83,6 +84,8 @@ pub enum Entry {
     Album(AlbumHit),
     Artist(ArtistHit),
     Playlist(PlaylistSummary),
+    Show(ShowHit),
+    QueueItem { index: usize, track: TrackHit },
     PlayContext { uri: String, label: String },
 }
 
@@ -102,6 +105,8 @@ impl Entry {
 
 const MAX_ARTISTS: usize = 3;
 const MAX_ALBUMS: usize = 5;
+const MAX_SHOWS: usize = 3;
+const MAX_EPISODES: usize = 5;
 
 fn search_entries(r: SearchResults) -> Vec<Entry> {
     let mut out = Vec::new();
@@ -117,7 +122,23 @@ fn search_entries(r: SearchResults) -> Vec<Entry> {
         out.push(Entry::Header("Temas".into()));
         out.extend(r.tracks.into_iter().map(Entry::Track));
     }
+    if !r.shows.is_empty() {
+        out.push(Entry::Header("Podcasts".into()));
+        out.extend(r.shows.into_iter().take(MAX_SHOWS).map(Entry::Show));
+    }
+    if !r.episodes.is_empty() {
+        out.push(Entry::Header("Episodios".into()));
+        out.extend(r.episodes.into_iter().take(MAX_EPISODES).map(Entry::Track));
+    }
     out
+}
+
+fn track_hit(t: &crate::player::TrackInfo) -> TrackHit {
+    TrackHit { uri: t.uri.clone(), name: t.title.clone(), artists: t.artist.clone(), duration_ms: t.duration_ms }
+}
+
+fn queue_entries(tracks: &[crate::player::TrackInfo]) -> Vec<Entry> {
+    tracks.iter().enumerate().map(|(index, t)| Entry::QueueItem { index, track: track_hit(t) }).collect()
 }
 
 fn artist_entries(page: ArtistPage) -> Vec<Entry> {
@@ -196,6 +217,7 @@ pub struct Tui {
     parked: HashMap<Tab, View>,
     playlists_rx: Option<mpsc::Receiver<PlaylistsResult>>,
     tracklist_rx: Option<(Tab, mpsc::Receiver<TrackListResult>)>,
+    radio_rx: Option<mpsc::Receiver<RadioResult>>,
     /// Teclado en pantalla (muOS, sin teclado físico)
     osk: bool,
     osk_row: usize,
@@ -281,6 +303,7 @@ impl Tui {
             parked: HashMap::new(),
             playlists_rx: None,
             tracklist_rx: None,
+            radio_rx: None,
             osk: osk_enabled(),
             osk_row: 0,
             osk_col: 0,
@@ -478,6 +501,18 @@ impl Tui {
                 }
             }
 
+            if let Some(rx) = &self.radio_rx {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.radio_rx = None;
+                        self.apply_radio_result(result);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.radio_rx = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            self.update_queue_view();
+
             if let Some(rx) = &self.artist_rx {
                 match rx.try_recv() {
                     Ok(result) => {
@@ -533,7 +568,7 @@ impl Tui {
 
         // Barra de pestañas
         let tabs = Tabs::default()
-            .titles(vec!["Buscar", "Playlists", "Liked", "Now Playing"])
+            .titles(vec!["Buscar", "Playlists", "Liked", "Cola", "Now Playing"])
             .select(self.current_tab.clone() as usize)
             .style(Style::default().fg(ratatui::prelude::Color::Cyan))
             .highlight_style(Style::default()
@@ -545,7 +580,7 @@ impl Tui {
         // Contenido principal
         match self.current_tab {
             Tab::Search => self.draw_search(frame, chunks[1]),
-            Tab::Playlists | Tab::Liked => self.render_entries(frame, chunks[1]),
+            Tab::Playlists | Tab::Liked | Tab::Queue => self.render_entries(frame, chunks[1]),
             Tab::NowPlaying => self.draw_now_playing(frame, chunks[1]),
         }
 
@@ -570,7 +605,7 @@ impl Tui {
         if self.osk {
             "X pausa · L1/R1 ant/sig · ←/→ L2/R2 vol · A reproducir/letra · Y buscar · Select pestaña · Start salir"
         } else {
-            "Espacio pausa · n/p sig/ant · </> ±10s · ←/→ vol · z aleatorio · r repetir · l letra · Enter reproducir · s buscar · Tab pestaña · ? ayuda · q salir"
+            "Espacio pausa · n siguiente · p anterior · </> ±10s · ←/→ vol · z aleatorio · r repetir · l letra · e radio · c encolar · a/d ir a artista/álbum · Enter elegir · s buscar · Tab pestaña · ? ayuda · q salir"
         }
     }
 
@@ -733,6 +768,17 @@ impl Tui {
                         Span::styled(extra, dim),
                     ]))
                 }
+                Entry::Show(sh) => ListItem::new(Line::from(vec![
+                    Span::styled("  ◎ ", Style::default().fg(Color::LightRed)),
+                    Span::raw(sh.name.clone()),
+                    Span::styled(if sh.publisher.is_empty() { String::new() } else { format!(" — {}", sh.publisher) }, dim),
+                ])),
+                Entry::QueueItem { index, track } => ListItem::new(Line::from(vec![
+                    Span::styled(format!("{:>3}. ", index + 1), dim),
+                    Span::raw(track.name.clone()),
+                    Span::styled(format!(" — {}", track.artists), dim),
+                    Span::styled(if track.duration_ms > 0 { format!("  {}", fmt_duration(track.duration_ms)) } else { String::new() }, dim),
+                ])),
                 Entry::PlayContext { label, .. } => ListItem::new(Line::from(Span::styled(
                     format!("  ▶ {}", label),
                     Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
@@ -749,6 +795,7 @@ impl Tui {
             match self.current_tab {
                 Tab::Playlists => "Playlists".to_string(),
                 Tab::Liked => "Liked Songs".to_string(),
+                Tab::Queue => "Cola · Enter salta a ese tema".to_string(),
                 _ => "Resultados".to_string(),
             }
         };
@@ -760,7 +807,15 @@ impl Tui {
         if self.entries.is_empty() {
             let loading = self.tracklist_rx.as_ref().is_some_and(|(t, _)| *t == self.current_tab)
                 || (self.current_tab == Tab::Playlists && self.playlists_rx.is_some());
-            let text = if loading { "Cargando..." } else if self.current_tab == Tab::Search { "" } else { "Vacío" };
+            let text = if loading {
+                "Cargando..."
+            } else {
+                match self.current_tab {
+                    Tab::Search => "",
+                    Tab::Queue => "La cola está vacía.",
+                    _ => "Vacío",
+                }
+            };
             let widget = Paragraph::new(text)
                 .style(Style::default().fg(Color::DarkGray))
                 .block(Block::default().borders(Borders::ALL).title(title));
@@ -1028,6 +1083,9 @@ impl Tui {
             "  z       : Aleatorio",
             "  r       : Repetir (no/todo/tema)",
             "  l       : Mostrar/ocultar letra",
+            "  e       : Radio del tema/artista/álbum",
+            "  c       : Agregar tema a la cola",
+            "  a / d   : Ir al artista / álbum que suena",
             "  ?       : Ayuda",
             "  q       : Salir",
         ];
@@ -1133,10 +1191,18 @@ impl Tui {
             KeyCode::Char(' ') => self.player_mut()?.toggle_playback()?,
             KeyCode::Char('n') => self.player_mut()?.next()?,
             KeyCode::Char('z') => self.player_mut()?.toggle_shuffle()?,
+            KeyCode::Char('e') => self.start_radio()?,
+            KeyCode::Char('c') => self.enqueue_selected()?,
+            KeyCode::Char('a') => self.go_to_current(false)?,
+            KeyCode::Char('d') => self.go_to_current(true)?,
             KeyCode::Char('l') => self.toggle_lyrics(),
             KeyCode::Enter if self.current_tab == Tab::NowPlaying => self.toggle_lyrics(),
             KeyCode::Char('r') => self.player_mut()?.cycle_repeat()?,
-            KeyCode::Char('p') => self.player_mut()?.prev()?,
+            KeyCode::Char('p') => {
+                if let Some(msg) = self.player_mut()?.prev()? {
+                    self.status = Some(msg);
+                }
+            }
             KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Right => {
                 let p = self.player_mut()?;
                 let vol = p.volume_pct();
@@ -1171,7 +1237,8 @@ impl Tui {
         let next = match self.current_tab {
             Tab::Search => Tab::Playlists,
             Tab::Playlists => Tab::Liked,
-            Tab::Liked => Tab::NowPlaying,
+            Tab::Liked => Tab::Queue,
+            Tab::Queue => Tab::NowPlaying,
             Tab::NowPlaying => Tab::Search,
         };
         self.switch_tab(next);
@@ -1187,6 +1254,11 @@ impl Tui {
         self.current_tab = tab;
         let view = self.parked.remove(&tab).unwrap_or_default();
         self.put_view(view);
+        if self.current_tab == Tab::Queue {
+            if let Some(p) = &self.player {
+                p.request_queue();
+            }
+        }
         if self.entries.is_empty() {
             self.load_tab();
         }
@@ -1333,8 +1405,16 @@ impl Tui {
                 self.status = Some(label);
             }
             Entry::Album(a) => {
-                self.player_mut()?.play_context(&a.uri)?;
-                self.status = Some(format!("▶ {} - {}", a.name, a.artists));
+                let label = format!("{} - {}", a.name, a.artists);
+                self.open_context(a.uri, a.name, label)?;
+            }
+            Entry::Show(sh) => {
+                let name = sh.name.clone();
+                self.open_context(sh.uri, sh.name, name)?;
+            }
+            Entry::QueueItem { index, track } => {
+                self.player_mut()?.jump_to_queue(index)?;
+                self.status = Some(format!("▶ {} - {}", track.name, track.artists));
             }
             Entry::PlayContext { uri, label } => {
                 self.player_mut()?.play_context(&uri)?;
@@ -1351,15 +1431,134 @@ impl Tui {
                 library::spawn_playlist(session, p, tx);
                 self.tracklist_rx = Some((self.current_tab, rx));
             }
-            Entry::Artist(a) => {
-                let session = self.player.as_ref().and_then(|p| p.session());
-                let (tx, rx) = mpsc::channel();
-                self.status = Some(format!("Cargando {}...", a.name));
-                self.api.spawn_artist(session, a, tx)?;
-                self.artist_rx = Some(rx);
-            }
+            Entry::Artist(a) => self.open_artist(a)?,
         }
         Ok(())
+    }
+
+    fn session(&self) -> Result<librespot::core::session::Session> {
+        self.player
+            .as_ref()
+            .and_then(|p| p.session())
+            .ok_or_else(|| anyhow::anyhow!("sin sesión de Spotify"))
+    }
+
+    fn open_context(&mut self, uri: String, name: String, label: String) -> Result<()> {
+        let session = self.session()?;
+        let (tx, rx) = mpsc::channel();
+        self.status = Some(format!("Cargando {}...", label));
+        library::spawn_context(session, uri, name, tx);
+        self.tracklist_rx = Some((self.current_tab, rx));
+        Ok(())
+    }
+
+    fn open_artist(&mut self, artist: ArtistHit) -> Result<()> {
+        let session = self.player.as_ref().and_then(|p| p.session());
+        let (tx, rx) = mpsc::channel();
+        self.status = Some(format!("Cargando {}...", artist.name));
+        self.api.spawn_artist(session, artist, tx)?;
+        self.artist_rx = Some(rx);
+        Ok(())
+    }
+
+    fn selected_seed(&self) -> Option<(String, String)> {
+        if self.current_tab == Tab::NowPlaying {
+            let t = self.player.as_ref()?.current_track()?;
+            return Some((t.uri.clone(), t.title.clone()));
+        }
+        match self.entries.get(self.cursor)? {
+            Entry::Track(t) | Entry::QueueItem { track: t, .. } => Some((t.uri.clone(), t.name.clone())),
+            Entry::Artist(a) => Some((a.uri.clone(), a.name.clone())),
+            Entry::Album(a) => Some((a.uri.clone(), a.name.clone())),
+            _ => None,
+        }
+    }
+
+    fn start_radio(&mut self) -> Result<()> {
+        let Some((uri, name)) = self.selected_seed() else {
+            self.status = Some("Elegí un tema, artista o álbum para armar la radio.".to_string());
+            return Ok(());
+        };
+        if uri.starts_with("spotify:episode:") {
+            self.status = Some("No hay radio para episodios de podcast.".to_string());
+            return Ok(());
+        }
+        let session = self.session()?;
+        let (tx, rx) = mpsc::channel();
+        library::spawn_radio(session, uri, name.clone(), tx);
+        self.radio_rx = Some(rx);
+        self.status = Some(format!("Armando la radio de {}...", name));
+        Ok(())
+    }
+
+    fn apply_radio_result(&mut self, result: RadioResult) {
+        match result {
+            Ok((uri, name)) => {
+                let played = self.player_mut().and_then(|p| p.play_context(&uri));
+                self.status = Some(match played {
+                    Ok(()) => format!("Radio de {}", name),
+                    Err(e) => format!("Error: {}", e),
+                });
+            }
+            Err(e) => {
+                log::warn!("radio: {}", e);
+                self.status = Some(format!("No se pudo armar la radio: {}", e));
+            }
+        }
+    }
+
+    fn enqueue_selected(&mut self) -> Result<()> {
+        let track = match self.entries.get(self.cursor) {
+            Some(Entry::Track(t)) if self.current_tab != Tab::NowPlaying => t.clone(),
+            _ => {
+                self.status = Some("Elegí un tema de una lista para agregarlo a la cola.".to_string());
+                return Ok(());
+            }
+        };
+        let info = crate::player::TrackInfo {
+            uri: track.uri.clone(),
+            title: track.name.clone(),
+            artist: track.artists.clone(),
+            duration_ms: track.duration_ms,
+            ..Default::default()
+        };
+        self.player_mut()?.add_to_queue(info)?;
+        self.status = Some(format!("En cola: {} - {}", track.name, track.artists));
+        Ok(())
+    }
+
+    fn go_to_current(&mut self, album: bool) -> Result<()> {
+        let Some(t) = self.player.as_ref().and_then(|p| p.current_track()).cloned() else {
+            self.status = Some("No hay nada sonando.".to_string());
+            return Ok(());
+        };
+        let (uri, name) = if album { (t.album_uri, t.album) } else { (t.artist_uri, t.artist) };
+        if uri.is_empty() {
+            self.status = Some(format!("Spotify todavía no informó el {} de este tema.", if album { "álbum" } else { "artista" }));
+            return Ok(());
+        }
+        self.switch_tab(Tab::Search);
+        self.searching = false;
+        if album {
+            let label = name.clone();
+            self.open_context(uri, name, label)
+        } else {
+            let id = uri.trim_start_matches("spotify:artist:").to_string();
+            let main = name.split(", ").next().unwrap_or(&name).to_string();
+            self.open_artist(ArtistHit { uri, id, name: main, genres: String::new() })
+        }
+    }
+
+    fn update_queue_view(&mut self) {
+        if self.current_tab != Tab::Queue {
+            return;
+        }
+        let Some(player) = self.player.as_ref() else { return };
+        let entries = queue_entries(&player.queue_view());
+        if entries != self.entries {
+            self.entries = entries;
+            self.clamp_cursor();
+        }
     }
 
     fn apply_artist_result(&mut self, result: ArtistResult) {
@@ -1609,6 +1808,8 @@ mod tests {
         tui.next_tab();
         assert_eq!(tui.current_tab, Tab::Liked);
         tui.next_tab();
+        assert_eq!(tui.current_tab, Tab::Queue);
+        tui.next_tab();
         assert_eq!(tui.current_tab, Tab::NowPlaying);
     }
 
@@ -1758,6 +1959,7 @@ mod tests {
             tracks: vec![],
             albums: (0..7).map(|i| album(&i.to_string())).collect(),
             artists: vec![artist("a"), artist("b")],
+            ..Default::default()
         }));
         assert_eq!(tui.entries[0], Entry::Header("Artistas".into()));
         assert_eq!(tui.entries.len(), 1 + 2 + 1 + MAX_ALBUMS);
@@ -1808,6 +2010,7 @@ mod tests {
         tui.next_tab();
         tui.next_tab();
         tui.next_tab();
+        tui.next_tab();
         assert_eq!(tui.current_tab, Tab::Search);
         assert!(matches!(&tui.entries[1], Entry::Artist(_)));
         tui.next_tab();
@@ -1834,5 +2037,39 @@ mod tests {
         assert_eq!(tui.entries_title, "Liked Songs");
         assert!(tui.entries_back.is_empty());
         assert_eq!(tui.entries.len(), 3);
+    }
+
+    #[test]
+    fn search_adds_podcast_sections() {
+        let mut tui = osk_tui();
+        tui.searching = false;
+        let ep = TrackHit { uri: "spotify:episode:e".into(), name: "Ep".into(), artists: "2026-01-01".into(), duration_ms: 1 };
+        tui.apply_search_result(Ok(SearchResults {
+            shows: (0..5).map(|i| ShowHit { uri: format!("spotify:show:{}", i), name: "P".into(), publisher: String::new() }).collect(),
+            episodes: vec![ep.clone()],
+            ..Default::default()
+        }));
+        assert_eq!(tui.entries[0], Entry::Header("Podcasts".into()));
+        assert_eq!(tui.entries.len(), 1 + MAX_SHOWS + 1 + 1);
+        assert_eq!(tui.entries.last(), Some(&Entry::Track(ep)));
+    }
+
+    #[test]
+    fn queue_tab_mirrors_local_queue_and_enqueue_inserts_in_order() {
+        let config = Config::default();
+        let mut player = crate::player::PlayerManager::new(&config).unwrap();
+        let t = |n: &str| crate::player::TrackInfo { uri: format!("spotify:track:{}", n), title: n.into(), ..Default::default() };
+        player.debug_set_local_queue(vec![t("a"), t("b"), t("c")], 0);
+        player.add_to_queue(t("x")).unwrap();
+        player.add_to_queue(t("y")).unwrap();
+        let titles: Vec<String> = player.queue_view().into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, vec!["x", "y", "b", "c"]);
+
+        let api = crate::api::SpotifyClient::new(&config);
+        let mut tui = Tui::new(&config, Some(player), api, std::path::PathBuf::from("/tmp/spoty-test"));
+        tui.switch_tab(Tab::Queue);
+        tui.update_queue_view();
+        assert_eq!(tui.entries.len(), 4);
+        assert!(matches!(&tui.entries[0], Entry::QueueItem { index: 0, track } if track.name == "x"));
     }
 }

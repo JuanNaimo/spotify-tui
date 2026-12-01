@@ -4,7 +4,8 @@ use librespot::core::session::Session;
 use librespot::core::spotify_id::SpotifyId;
 use librespot::protocol::extended_metadata::{BatchedEntityRequest, EntityRequest, ExtensionQuery};
 use librespot::protocol::extension_kind::ExtensionKind;
-use librespot::protocol::metadata::Track;
+use librespot::core::spotify_uri::SpotifyUri;
+use librespot::protocol::metadata::{Episode, Track};
 use librespot::protocol::playlist4_external::SelectedListContent;
 use protobuf::{EnumOrUnknown, Message};
 use std::collections::HashMap;
@@ -12,6 +13,7 @@ use std::sync::mpsc::Sender;
 
 const METADATA_BATCH: usize = 100;
 const MAX_CONTEXT_PAGES: usize = 20;
+const MAX_EPISODES: usize = 50;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlaylistSummary {
@@ -30,6 +32,7 @@ pub struct TrackList {
 
 pub type PlaylistsResult = std::result::Result<Vec<PlaylistSummary>, String>;
 pub type TrackListResult = std::result::Result<TrackList, String>;
+pub type RadioResult = std::result::Result<(String, String), String>;
 
 pub fn liked_uri(session: &Session) -> String {
     format!("spotify:user:{}:collection", session.username())
@@ -47,6 +50,61 @@ pub fn spawn_playlist(session: Session, summary: PlaylistSummary, tx: Sender<Tra
     session.spawn(async move {
         let _ = tx.send(playlist(&s, summary).await.map_err(|e| e.to_string()));
     });
+}
+
+pub fn spawn_context(session: Session, uri: String, name: String, tx: Sender<TrackListResult>) {
+    let s = session.clone();
+    session.spawn(async move {
+        let _ = tx.send(context_list(&s, &uri, &name).await.map_err(|e| e.to_string()));
+    });
+}
+
+pub fn spawn_radio(session: Session, seed_uri: String, label: String, tx: Sender<RadioResult>) {
+    let s = session.clone();
+    session.spawn(async move {
+        let r = radio(&s, &seed_uri).await.map(|uri| (uri, label));
+        let _ = tx.send(r.map_err(|e| e.to_string()));
+    });
+}
+
+pub async fn radio(session: &Session, seed_uri: &str) -> Result<String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Resp {
+        #[serde(default)]
+        media_items: Vec<Item>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Item {
+        uri: String,
+    }
+    let seed = SpotifyUri::from_uri(seed_uri).map_err(|e| anyhow!("{}", e))?;
+    let bytes = session.spclient().get_radio_for_track(&seed).await?;
+    let resp: Resp = serde_json::from_slice(&bytes)?;
+    resp.media_items
+        .into_iter()
+        .map(|i| i.uri)
+        .find(|u| u.starts_with("spotify:playlist:"))
+        .ok_or_else(|| anyhow!("Spotify no armó una radio para esto"))
+}
+
+pub async fn context_list(session: &Session, uri: &str, name: &str) -> Result<TrackList> {
+    let ctx = session.spclient().get_context(uri).await?;
+    let mut uris: Vec<String> = ctx
+        .pages
+        .iter()
+        .flat_map(|p| p.tracks.iter().map(|t| t.uri().to_string()))
+        .filter(|u| u.starts_with("spotify:track:") || u.starts_with("spotify:episode:"))
+        .collect();
+    if uri.starts_with("spotify:show:") {
+        uris.truncate(MAX_EPISODES);
+    }
+    let described = ctx.metadata.get("context_description").cloned().unwrap_or_default();
+    Ok(TrackList {
+        uri: uri.to_string(),
+        name: if name.is_empty() { described } else { name.to_string() },
+        tracks: tracks_metadata(session, &uris).await?,
+    })
 }
 
 pub fn spawn_liked(session: Session, tx: Sender<TrackListResult>) {
@@ -149,7 +207,11 @@ async fn tracks_metadata(session: &Session, uris: &[String]) -> Result<Vec<Track
                 .map(|u| EntityRequest {
                     entity_uri: u.clone(),
                     query: vec![ExtensionQuery {
-                        extension_kind: EnumOrUnknown::new(ExtensionKind::TRACK_V4),
+                        extension_kind: EnumOrUnknown::new(if u.starts_with("spotify:episode:") {
+                            ExtensionKind::EPISODE_V4
+                        } else {
+                            ExtensionKind::TRACK_V4
+                        }),
                         ..Default::default()
                     }],
                     ..Default::default()
@@ -161,16 +223,24 @@ async fn tracks_metadata(session: &Session, uris: &[String]) -> Result<Vec<Track
         for array in &resp.extended_metadata {
             for data in &array.extension_data {
                 let Some(any) = data.extension_data.as_ref() else { continue };
-                let Ok(track) = Track::parse_from_bytes(&any.value) else { continue };
-                found.insert(
-                    data.entity_uri.clone(),
+                let hit = if data.entity_uri.starts_with("spotify:episode:") {
+                    let Ok(ep) = Episode::parse_from_bytes(&any.value) else { continue };
+                    TrackHit {
+                        uri: data.entity_uri.clone(),
+                        name: ep.name().to_string(),
+                        artists: ep.show.get_or_default().name().to_string(),
+                        duration_ms: ep.duration().max(0) as u32,
+                    }
+                } else {
+                    let Ok(track) = Track::parse_from_bytes(&any.value) else { continue };
                     TrackHit {
                         uri: data.entity_uri.clone(),
                         name: track.name().to_string(),
                         artists: track.artist.iter().map(|a| a.name().to_string()).collect::<Vec<_>>().join(", "),
                         duration_ms: track.duration().max(0) as u32,
-                    },
-                );
+                    }
+                };
+                found.insert(data.entity_uri.clone(), hit);
             }
         }
     }

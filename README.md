@@ -50,10 +50,18 @@ La búsqueda usa el token de la sesión de Spotify ya iniciada, así que no hace
 falta configurar nada. `client_id`/`client_secret` son opcionales: sirven de
 respaldo si el token de la sesión falla.
 
-Los resultados se agrupan en Artistas, Álbumes y Temas. Enter (A) en un tema
-lo reproduce con el resto de los temas como cola; en un álbum lo reproduce
-entero; en un artista abre su página (populares y discografía), de donde se
-vuelve con Esc (B). Reproducir álbumes y artistas requiere Soloist.
+Los resultados se agrupan en Artistas, Álbumes, Temas, Podcasts y Episodios.
+Enter (A) en un tema lo reproduce con el resto de los temas como cola; en un
+álbum o podcast abre sus temas/episodios; en un artista abre su página
+(populares y discografía). Esc (B) vuelve atrás. Reproducir listas completas
+requiere Soloist.
+
+### Radio, cola e ir al artista
+
+- `e`: radio del tema, artista o álbum seleccionado (o del que suena, en Now Playing).
+- `c`: agrega el tema seleccionado a la cola, después del actual.
+- Pestaña **Cola**: la cola completa; Enter salta a ese tema.
+- `a` / `d`: abre el artista / álbum del tema que suena.
 
 ### Playlists y Liked
 

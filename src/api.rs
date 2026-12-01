@@ -48,16 +48,29 @@ pub struct ArtistHit {
     pub genres: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShowHit {
+    pub uri: String,
+    pub name: String,
+    pub publisher: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchResults {
     pub tracks: Vec<TrackHit>,
     pub albums: Vec<AlbumHit>,
     pub artists: Vec<ArtistHit>,
+    pub shows: Vec<ShowHit>,
+    pub episodes: Vec<TrackHit>,
 }
 
 impl SearchResults {
     pub fn is_empty(&self) -> bool {
-        self.tracks.is_empty() && self.albums.is_empty() && self.artists.is_empty()
+        self.tracks.is_empty()
+            && self.albums.is_empty()
+            && self.artists.is_empty()
+            && self.shows.is_empty()
+            && self.episodes.is_empty()
     }
 }
 
@@ -96,9 +109,9 @@ impl SpotifyClient {
     /// Lanzar una búsqueda de pistas en segundo plano.
     /// Con sesión de librespot se usa su runtime y su token; si no, client credentials.
     pub fn spawn_search(&self, session: Option<Session>, query: String, tx: Sender<SearchResult>) -> Result<()> {
-        self.spawn(session, tx, move |token, _market| {
+        self.spawn(session, tx, move |token, market| {
             let query = query.clone();
-            async move { search(&token, &query).await }
+            async move { search(&token, &market, &query).await }
         })
     }
 
@@ -209,6 +222,24 @@ struct SearchResponse {
     tracks: Option<Paging<ApiTrack>>,
     albums: Option<Paging<ApiAlbum>>,
     artists: Option<Paging<ApiArtistFull>>,
+    shows: Option<Paging<ApiShow>>,
+    episodes: Option<Paging<ApiEpisode>>,
+}
+#[derive(Deserialize)]
+struct ApiShow {
+    uri: Option<String>,
+    name: String,
+    #[serde(default)]
+    publisher: String,
+}
+#[derive(Deserialize)]
+struct ApiEpisode {
+    uri: Option<String>,
+    name: String,
+    #[serde(default)]
+    duration_ms: u32,
+    #[serde(default)]
+    release_date: String,
 }
 #[derive(Deserialize)]
 struct Paging<T> {
@@ -283,12 +314,24 @@ fn to_artist(a: ApiArtistFull) -> Option<ArtistHit> {
     Some(ArtistHit { uri, id, name: a.name, genres: a.genres.into_iter().take(3).collect::<Vec<_>>().join(", ") })
 }
 
+fn to_show(s: ApiShow) -> Option<ShowHit> {
+    let uri = s.uri.filter(|u| u.starts_with("spotify:show:"))?;
+    Some(ShowHit { uri, name: s.name, publisher: s.publisher })
+}
+
+fn to_episode(e: ApiEpisode) -> Option<TrackHit> {
+    let uri = e.uri.filter(|u| u.starts_with("spotify:episode:"))?;
+    Some(TrackHit { uri, name: e.name, artists: e.release_date, duration_ms: e.duration_ms })
+}
+
 fn parse_search(json: &str) -> Result<SearchResults> {
     let resp: SearchResponse = serde_json::from_str(json)?;
     Ok(SearchResults {
         tracks: flatten(resp.tracks).filter_map(to_track).collect(),
         albums: flatten(resp.albums).filter_map(to_album).collect(),
         artists: flatten(resp.artists).filter_map(to_artist).collect(),
+        shows: flatten(resp.shows).filter_map(to_show).collect(),
+        episodes: flatten(resp.episodes).filter_map(to_episode).collect(),
     })
 }
 
@@ -312,13 +355,18 @@ async fn get_json(token: &str, url: &str, query: &[(&str, &str)]) -> Result<Stri
     Ok(text)
 }
 
-/// GET /v1/search?type=track,album,artist
-async fn search(token: &str, query: &str) -> Result<SearchResults> {
+/// GET /v1/search?type=track,album,artist,show,episode
+async fn search(token: &str, market: &str, query: &str) -> Result<SearchResults> {
     let limit = SEARCH_LIMIT.to_string();
     let text = get_json(
         token,
         "https://api.spotify.com/v1/search",
-        &[("q", query), ("type", "track,album,artist"), ("limit", limit.as_str())],
+        &[
+            ("q", query),
+            ("type", "track,album,artist,show,episode"),
+            ("limit", limit.as_str()),
+            ("market", market),
+        ],
     )
     .await?;
     parse_search(&text)
@@ -418,5 +466,18 @@ mod tests {
         assert_eq!(parse_top_tracks(top).unwrap()[0].name, "Hit");
         let albums = r#"{"items":[{"uri":"spotify:album:x","name":"Single","release_date":"2020","artists":[]}]}"#;
         assert_eq!(parse_albums(albums).unwrap()[0].year, "2020");
+    }
+
+    #[test]
+    fn parses_shows_and_episodes_in_search() {
+        let json = r#"{
+            "shows":{"items":[{"uri":"spotify:show:s1","name":"Pod","publisher":"Pub"}]},
+            "episodes":{"items":[{"uri":"spotify:episode:e1","name":"Ep 1","duration_ms":60000,"release_date":"2026-11-30"}, null]}
+        }"#;
+        let r = parse_search(json).unwrap();
+        assert_eq!(r.shows, vec![ShowHit { uri: "spotify:show:s1".into(), name: "Pod".into(), publisher: "Pub".into() }]);
+        assert_eq!(r.episodes.len(), 1);
+        assert_eq!(r.episodes[0].artists, "2026-11-30");
+        assert!(!r.is_empty());
     }
 }

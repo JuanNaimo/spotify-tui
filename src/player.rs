@@ -30,6 +30,8 @@ pub struct TrackInfo {
     pub duration_ms: u32,
     pub album: String,
     pub cover_url: String,
+    pub artist_uri: String,
+    pub album_uri: String,
 }
 
 /// Volumen compartido entre el reproductor y la TUI.
@@ -76,6 +78,7 @@ pub struct PlayerManager {
     expected_uri: Option<String>,
     seen_expected: bool,
     last_position: u32,
+    queued_ahead: usize,
 }
 
 impl PlayerManager {
@@ -96,6 +99,7 @@ impl PlayerManager {
             expected_uri: None,
             seen_expected: false,
             last_position: 0,
+            queued_ahead: 0,
         })
     }
 
@@ -295,6 +299,11 @@ impl PlayerManager {
             self.uri_of(&info)?;
             soloist.ready()?;
             soloist.play(Some(&info.uri));
+            if pos == self.queue_pos + 1 {
+                self.queued_ahead = self.queued_ahead.saturating_sub(1);
+            } else if pos != self.queue_pos {
+                self.queued_ahead = 0;
+            }
             self.expected_uri = Some(info.uri.clone());
             self.seen_expected = false;
             self.last_position = 0;
@@ -373,22 +382,28 @@ impl PlayerManager {
     }
 
     /// Pista anterior
-    pub fn prev(&mut self) -> Result<()> {
+    pub fn prev(&mut self) -> Result<Option<String>> {
+        const FIRST: &str = "Es el primer tema de la lista: no hay anterior";
         if let Some(s) = &self.soloist {
             s.ready()?;
             if self.position() > 3000 {
                 s.seek(0);
-                return Ok(());
+                return Ok(Some("Desde el principio · p de nuevo para el anterior".to_string()));
             }
-            if self.expected_uri.is_none() || self.queue_pos == 0 {
+            if !self.local_queue_active() {
+                if s.state().has_previous == Some(false) {
+                    s.seek(0);
+                    return Ok(Some(FIRST.to_string()));
+                }
                 s.skip_prev();
-                return Ok(());
+                return Ok(None);
             }
         }
         if self.queue_pos > 0 {
-            self.play_from_queue(self.queue_pos - 1)
+            self.play_from_queue(self.queue_pos - 1)?;
+            Ok(None)
         } else {
-            Ok(())
+            Ok(Some(FIRST.to_string()))
         }
     }
 
@@ -471,6 +486,8 @@ impl PlayerManager {
                 track.title = st.title.clone();
                 track.artist = st.artist.clone();
                 track.album = st.album.clone();
+                track.artist_uri = st.artist_uri.clone();
+                track.album_uri = st.album_uri.clone();
                 track.cover_url = st.cover_url.clone();
                 track.duration_ms = st.duration_ms;
             }
@@ -536,7 +553,7 @@ impl PlayerManager {
     }
 
     pub fn upcoming(&self, limit: usize) -> Vec<TrackInfo> {
-        if self.expected_uri.is_some() && self.queue_pos + 1 < self.queue.len() {
+        if self.local_queue_active() {
             return self.queue.iter().skip(self.queue_pos + 1).take(limit).cloned().collect();
         }
         self.soloist
@@ -553,10 +570,64 @@ impl PlayerManager {
                         duration_ms: i.duration_ms,
                         album: i.album,
                         cover_url: i.cover_url,
+                        artist_uri: i.artist_uri,
+                        album_uri: i.album_uri,
                     })
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    #[cfg(test)]
+    pub fn debug_set_local_queue(&mut self, tracks: Vec<TrackInfo>, pos: usize) {
+        self.expected_uri = tracks.get(pos).map(|t| t.uri.clone());
+        self.queue = tracks;
+        self.queue_pos = pos;
+        self.queued_ahead = 0;
+    }
+
+    fn local_queue_active(&self) -> bool {
+        self.expected_uri.is_some() && !self.queue.is_empty()
+    }
+
+    pub fn add_to_queue(&mut self, track: TrackInfo) -> Result<()> {
+        if self.local_queue_active() {
+            let at = (self.queue_pos + 1 + self.queued_ahead).min(self.queue.len());
+            self.queue.insert(at, track);
+            self.queued_ahead += 1;
+            return Ok(());
+        }
+        let s = self.soloist.as_ref().ok_or_else(|| anyhow::anyhow!("la cola requiere Soloist"))?;
+        if !track.uri.starts_with("spotify:track:") {
+            anyhow::bail!("solo se pueden encolar temas");
+        }
+        s.ready()?;
+        s.add_to_queue(&track.uri);
+        Ok(())
+    }
+
+    pub fn request_queue(&self) {
+        if let Some(s) = &self.soloist {
+            if s.ready().is_ok() {
+                s.request_queue();
+            }
+        }
+    }
+
+    pub fn queue_view(&self) -> Vec<TrackInfo> {
+        self.upcoming(usize::MAX)
+    }
+
+    pub fn jump_to_queue(&mut self, index: usize) -> Result<()> {
+        if self.local_queue_active() {
+            return self.play_from_queue(self.queue_pos + 1 + index);
+        }
+        let s = self.soloist.as_ref().ok_or_else(|| anyhow::anyhow!("la cola requiere Soloist"))?;
+        s.ready()?;
+        for _ in 0..=index {
+            s.skip_next();
+        }
+        Ok(())
     }
 
     pub fn backend_notice(&self) -> Option<String> {
