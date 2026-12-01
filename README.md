@@ -50,6 +50,11 @@ La búsqueda usa el token de la sesión de Spotify ya iniciada, así que no hace
 falta configurar nada. `client_id`/`client_secret` son opcionales: sirven de
 respaldo si el token de la sesión falla.
 
+Los resultados se agrupan en Artistas, Álbumes y Temas. Enter (A) en un tema
+lo reproduce con el resto de los temas como cola; en un álbum lo reproduce
+entero; en un artista abre su página (populares y discografía), de donde se
+vuelve con Esc (B). Reproducir álbumes y artistas requiere Soloist.
+
 En muOS aparece un **teclado en pantalla**: el D-pad mueve, A escribe la tecla,
 B borra (con el campo vacío lo cierra), X agrega un espacio e Y lanza la búsqueda.
 Se activa solo en muOS; en la PC se fuerza con `SPOTY_OSK=1` (o se apaga con `SPOTY_OSK=0`).
@@ -67,6 +72,31 @@ initial_volume = 80
 client_id = "..."
 client_secret = "..."
 ```
+
+### Audio con Spotify Soloist (PC)
+
+Spotify dejó de entregar claves de audio a librespot para muchas cuentas
+(`error audio key 0 1`). Como alternativa, spoty-tui puede reproducir con
+[Spotify Soloist](https://developer.spotify.com/documentation/soloist), el
+cliente headless oficial, controlándolo por su API WebSocket local.
+
+1. Bajar Soloist desde la página oficial (no se redistribuye con spoty-tui) y
+   dejar el ejecutable en el `PATH`. Requiere PipeWire o PulseAudio y glibc ≥ 2.38.
+2. Generar una API key en <https://developer.spotify.com/dashboard/soloist>
+   (cuenta Premium) y guardarla:
+   `soloist setup-api-key -D ~/.config/spoty-tui/soloist`
+3. Activarlo en `config.toml`:
+
+   ```toml
+   soloist_bin = "soloist"
+   ```
+
+   La key también puede ir en `soloist_api_key = "..."`.
+4. La primera vez, elegir el dispositivo `device_name` desde Spotify Connect en
+   la app del celular para emparejarlo. Después queda guardado.
+
+Soloist corre como proceso hijo de spoty-tui y loguea en `soloist.log`. Los
+builds vencen a los 90 días: hay que bajar uno nuevo.
 
 Las credenciales de librespot quedan en `credentials.json` junto a la config.
 Logs en `spoty-tui.log` (mismo directorio).

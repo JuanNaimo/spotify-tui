@@ -1,6 +1,8 @@
 mod config;
 mod auth;
+mod pixelart;
 mod player;
+mod soloist;
 mod api;
 mod login;
 mod tui;

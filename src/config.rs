@@ -13,6 +13,10 @@ pub struct Config {
     pub initial_volume: u32,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
+    #[serde(default)]
+    pub soloist_bin: Option<String>,
+    #[serde(default)]
+    pub soloist_api_key: Option<String>,
 }
 
 impl Default for Config {
@@ -25,6 +29,8 @@ impl Default for Config {
             initial_volume: 50,
             client_id: None,
             client_secret: None,
+            soloist_bin: None,
+            soloist_api_key: None,
         }
     }
 }
@@ -103,6 +109,8 @@ mod tests {
             initial_volume: 75,
             client_id: Some("client123".to_string()),
             client_secret: Some("secret456".to_string()),
+            soloist_bin: None,
+            soloist_api_key: None,
         };
         
         let json = serde_json::to_string(&config).unwrap();
