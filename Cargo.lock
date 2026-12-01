@@ -3012,6 +3012,8 @@ dependencies = [
  "image",
  "librespot",
  "log",
+ "protobuf",
+ "protobuf-json-mapping",
  "ratatui",
  "reqwest",
  "serde",

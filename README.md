@@ -55,6 +55,17 @@ lo reproduce con el resto de los temas como cola; en un álbum lo reproduce
 entero; en un artista abre su página (populares y discografía), de donde se
 vuelve con Esc (B). Reproducir álbumes y artistas requiere Soloist.
 
+### Playlists y Liked
+
+Las pestañas Playlists y Liked se cargan con la sesión de librespot (no usan la
+Web API). Enter en una playlist abre sus temas; arriba de cada lista hay un
+"▶ Reproducir" para reproducirla entera. Esc (B) vuelve a la lista de playlists.
+
+### Letra
+
+`l` (o Enter/A en Now Playing) abre la letra a la derecha. Si está sincronizada,
+la línea actual se resalta y avanza sola.
+
 En muOS aparece un **teclado en pantalla**: el D-pad mueve, A escribe la tecla,
 B borra (con el campo vacío lo cierra), X agrega un espacio e Y lanza la búsqueda.
 Se activa solo en muOS; en la PC se fuerza con `SPOTY_OSK=1` (o se apaga con `SPOTY_OSK=0`).

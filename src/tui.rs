@@ -17,6 +17,9 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use crate::pixelart::{self, PixelArt, PixelArtWidget};
+use crate::lyrics::{self, LyricsResult};
+use crate::library::{self, PlaylistSummary, PlaylistsResult, TrackList, TrackListResult};
+use std::collections::HashMap;
 
 /// Guard para modo raw que restaura la terminal en caídas
 pub struct RawModeGuard {
@@ -57,7 +60,7 @@ pub enum TuiMode {
 }
 
 /// Estado de la UI
-#[derive(Debug, Clone, PartialEq, Copy)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Copy)]
 pub enum Tab {
     Search,
     Playlists,
@@ -79,7 +82,16 @@ pub enum Entry {
     Track(TrackHit),
     Album(AlbumHit),
     Artist(ArtistHit),
+    Playlist(PlaylistSummary),
     PlayContext { uri: String, label: String },
+}
+
+#[derive(Debug, Clone, Default)]
+struct View {
+    entries: Vec<Entry>,
+    title: String,
+    back: Vec<(Vec<Entry>, usize, String)>,
+    cursor: usize,
 }
 
 impl Entry {
@@ -124,6 +136,23 @@ fn artist_entries(page: ArtistPage) -> Vec<Entry> {
     out
 }
 
+fn playlist_entries(list: Vec<PlaylistSummary>) -> Vec<Entry> {
+    list.into_iter().map(Entry::Playlist).collect()
+}
+
+fn tracklist_entries(list: TrackList) -> Vec<Entry> {
+    let mut out = vec![Entry::PlayContext { uri: list.uri, label: format!("Reproducir {}", list.name) }];
+    if !list.tracks.is_empty() {
+        out.push(Entry::Header(format!("Temas ({})", list.tracks.len())));
+        out.extend(list.tracks.into_iter().map(Entry::Track));
+    }
+    out
+}
+
+fn v_first_selectable(entries: &[Entry]) -> usize {
+    entries.iter().position(Entry::selectable).unwrap_or(0)
+}
+
 fn fmt_duration(ms: u32) -> String {
     format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60)
 }
@@ -164,11 +193,19 @@ pub struct Tui {
     entries_title: String,
     entries_back: Vec<(Vec<Entry>, usize, String)>,
     artist_rx: Option<mpsc::Receiver<ArtistResult>>,
+    parked: HashMap<Tab, View>,
+    playlists_rx: Option<mpsc::Receiver<PlaylistsResult>>,
+    tracklist_rx: Option<(Tab, mpsc::Receiver<TrackListResult>)>,
     /// Teclado en pantalla (muOS, sin teclado físico)
     osk: bool,
     osk_row: usize,
     osk_col: usize,
     cover: Option<PixelArt>,
+    show_lyrics: bool,
+    lyrics: Option<LyricsResult>,
+    lyrics_uri: String,
+    lyrics_rx: Option<mpsc::Receiver<(String, LyricsResult)>>,
+    lyrics_scroll: usize,
     cover_url: String,
     cover_rx: Option<mpsc::Receiver<(String, std::result::Result<image::DynamicImage, String>)>>,
 }
@@ -241,10 +278,18 @@ impl Tui {
             entries_title: "Resultados".to_string(),
             entries_back: Vec::new(),
             artist_rx: None,
+            parked: HashMap::new(),
+            playlists_rx: None,
+            tracklist_rx: None,
             osk: osk_enabled(),
             osk_row: 0,
             osk_col: 0,
             cover: None,
+            show_lyrics: false,
+            lyrics: None,
+            lyrics_uri: String::new(),
+            lyrics_rx: None,
+            lyrics_scroll: 0,
             cover_url: String::new(),
             cover_rx: None,
         }
@@ -411,6 +456,28 @@ impl Tui {
                 _ => {}
             }
 
+            if let Some(rx) = &self.playlists_rx {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.playlists_rx = None;
+                        self.apply_playlists_result(result);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.playlists_rx = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+            if let Some((tab, rx)) = &self.tracklist_rx {
+                let tab = *tab;
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.tracklist_rx = None;
+                        self.apply_tracklist_result(tab, result);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.tracklist_rx = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+
             if let Some(rx) = &self.artist_rx {
                 match rx.try_recv() {
                     Ok(result) => {
@@ -428,6 +495,7 @@ impl Tui {
             // Actualizar progreso de la pista
             self.update_player_state();
             self.update_cover();
+            self.update_lyrics();
         }
 
         // Cortar hilos de login que sigan esperando
@@ -477,8 +545,7 @@ impl Tui {
         // Contenido principal
         match self.current_tab {
             Tab::Search => self.draw_search(frame, chunks[1]),
-            Tab::Playlists => self.draw_list(frame, chunks[1], "Playlists"),
-            Tab::Liked => self.draw_list(frame, chunks[1], "Liked Songs"),
+            Tab::Playlists | Tab::Liked => self.render_entries(frame, chunks[1]),
             Tab::NowPlaying => self.draw_now_playing(frame, chunks[1]),
         }
 
@@ -501,9 +568,9 @@ impl Tui {
 
     fn controls_hint(&self) -> &'static str {
         if self.osk {
-            "X pausa · L1/R1 ant/sig · ←/→ L2/R2 vol · A reproducir · Y buscar · Select pestaña · Start salir"
+            "X pausa · L1/R1 ant/sig · ←/→ L2/R2 vol · A reproducir/letra · Y buscar · Select pestaña · Start salir"
         } else {
-            "Espacio pausa · n/p sig/ant · </> ±10s · ←/→ vol · z aleatorio · r repetir · Enter reproducir · s buscar · Tab pestaña · ? ayuda · q salir"
+            "Espacio pausa · n/p sig/ant · </> ±10s · ←/→ vol · z aleatorio · r repetir · l letra · Enter reproducir · s buscar · Tab pestaña · ? ayuda · q salir"
         }
     }
 
@@ -586,58 +653,7 @@ impl Tui {
             .style(Style::default().fg(Color::Yellow));
         frame.render_widget(input_widget, chunks[0]);
 
-        // Lista de resultados
-        let dim = Style::default().fg(Color::DarkGray);
-        let items: Vec<ListItem> = self.entries.iter()
-            .map(|e| match e {
-                Entry::Header(h) => ListItem::new(Line::from(Span::styled(
-                    format!("── {} ", h),
-                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
-                ))),
-                Entry::Track(t) => ListItem::new(Line::from(vec![
-                    Span::raw("  ♪ "),
-                    Span::raw(t.name.clone()),
-                    Span::styled(format!(" — {}", t.artists), dim),
-                    Span::styled(format!("  {}", fmt_duration(t.duration_ms)), dim),
-                ])),
-                Entry::Album(a) => {
-                    let mut extra = String::new();
-                    if !a.year.is_empty() {
-                        extra.push_str(&format!(" ({})", a.year));
-                    }
-                    if a.total_tracks > 0 {
-                        extra.push_str(&format!(" · {} temas", a.total_tracks));
-                    }
-                    ListItem::new(Line::from(vec![
-                        Span::styled("  ◉ ", Style::default().fg(Color::Magenta)),
-                        Span::raw(a.name.clone()),
-                        Span::styled(format!(" — {}{}", a.artists, extra), dim),
-                    ]))
-                }
-                Entry::Artist(a) => ListItem::new(Line::from(vec![
-                    Span::styled("  ★ ", Style::default().fg(Color::Cyan)),
-                    Span::styled(a.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
-                    Span::styled(if a.genres.is_empty() { String::new() } else { format!("  {}", a.genres) }, dim),
-                ])),
-                Entry::PlayContext { label, .. } => ListItem::new(Line::from(Span::styled(
-                    format!("  ▶ {}", label),
-                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
-                ))),
-            })
-            .collect();
-        let mut list_state = ListState::default();
-        if !self.entries.is_empty() {
-            list_state.select(Some(self.cursor));
-        }
-        let title = if self.entries_back.is_empty() {
-            self.entries_title.clone()
-        } else {
-            format!("{}  ({} volver)", self.entries_title, if self.osk { "B" } else { "Esc" })
-        };
-        let list = List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-        frame.render_stateful_widget(list, chunks[1], &mut list_state);
+        self.render_entries(frame, chunks[1]);
 
         if !show_osk {
             return;
@@ -670,23 +686,90 @@ impl Tui {
         frame.render_widget(osk, chunks[2]);
     }
 
-    /// Dibujar lista genérica
-    fn draw_list(&self, frame: &mut Frame, area: ratatui::prelude::Rect, title: &str) {
-        let items: Vec<ListItem> = self.items.iter()
-            .map(|item| {
-                let line1 = format!("{} - {}", item.title, item.subtitle);
-                ListItem::new(line1)
+    fn render_entries(&self, frame: &mut Frame, area: Rect) {
+        use ratatui::prelude::Color;
+        use ratatui::text::{Line, Span};
+
+        let dim = Style::default().fg(Color::DarkGray);
+        let items: Vec<ListItem> = self.entries.iter()
+            .map(|e| match e {
+                Entry::Header(h) => ListItem::new(Line::from(Span::styled(
+                    format!("── {} ", h),
+                    Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+                ))),
+                Entry::Track(t) => ListItem::new(Line::from(vec![
+                    Span::raw("  ♪ "),
+                    Span::raw(t.name.clone()),
+                    Span::styled(format!(" — {}", t.artists), dim),
+                    Span::styled(format!("  {}", fmt_duration(t.duration_ms)), dim),
+                ])),
+                Entry::Album(a) => {
+                    let mut extra = String::new();
+                    if !a.year.is_empty() {
+                        extra.push_str(&format!(" ({})", a.year));
+                    }
+                    if a.total_tracks > 0 {
+                        extra.push_str(&format!(" · {} temas", a.total_tracks));
+                    }
+                    ListItem::new(Line::from(vec![
+                        Span::styled("  ◉ ", Style::default().fg(Color::Magenta)),
+                        Span::raw(a.name.clone()),
+                        Span::styled(format!(" — {}{}", a.artists, extra), dim),
+                    ]))
+                }
+                Entry::Artist(a) => ListItem::new(Line::from(vec![
+                    Span::styled("  ★ ", Style::default().fg(Color::Cyan)),
+                    Span::styled(a.name.clone(), Style::default().add_modifier(Modifier::BOLD)),
+                    Span::styled(if a.genres.is_empty() { String::new() } else { format!("  {}", a.genres) }, dim),
+                ])),
+                Entry::Playlist(p) => {
+                    let mut extra = format!(" — {} temas", p.length);
+                    if !p.owner.is_empty() {
+                        extra.push_str(&format!(" · de {}", p.owner));
+                    }
+                    ListItem::new(Line::from(vec![
+                        Span::styled("  ≡ ", Style::default().fg(Color::Green)),
+                        Span::raw(p.name.clone()),
+                        Span::styled(extra, dim),
+                    ]))
+                }
+                Entry::PlayContext { label, .. } => ListItem::new(Line::from(Span::styled(
+                    format!("  ▶ {}", label),
+                    Style::default().fg(Color::Green).add_modifier(Modifier::BOLD),
+                ))),
             })
             .collect();
-
-        // Crear ListState para controlar el cursor
         let mut list_state = ListState::default();
-        list_state.select(Some(self.cursor));
-
+        if !self.entries.is_empty() {
+            list_state.select(Some(self.cursor));
+        }
+        let base = if !self.entries_title.is_empty() {
+            self.entries_title.clone()
+        } else {
+            match self.current_tab {
+                Tab::Playlists => "Playlists".to_string(),
+                Tab::Liked => "Liked Songs".to_string(),
+                _ => "Resultados".to_string(),
+            }
+        };
+        let title = if self.entries_back.is_empty() {
+            base
+        } else {
+            format!("{}  ({} volver)", base, if self.osk { "B" } else { "Esc" })
+        };
+        if self.entries.is_empty() {
+            let loading = self.tracklist_rx.as_ref().is_some_and(|(t, _)| *t == self.current_tab)
+                || (self.current_tab == Tab::Playlists && self.playlists_rx.is_some());
+            let text = if loading { "Cargando..." } else if self.current_tab == Tab::Search { "" } else { "Vacío" };
+            let widget = Paragraph::new(text)
+                .style(Style::default().fg(Color::DarkGray))
+                .block(Block::default().borders(Borders::ALL).title(title));
+            frame.render_widget(widget, area);
+            return;
+        }
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(title))
             .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
-
         frame.render_stateful_widget(list, area, &mut list_state);
     }
 
@@ -695,9 +778,27 @@ impl Tui {
         use ratatui::prelude::Color;
         use ratatui::text::{Line, Span};
 
-        let block = Block::default().borders(Borders::ALL).title("Now Playing");
-        let inner = block.inner(area);
+        let key = if self.osk { "A" } else { "l" };
+        let button = if self.show_lyrics { format!(" [{}] Ocultar letra ", key) } else { format!(" [{}] Letra ", key) };
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title("Now Playing")
+            .title_top(Line::from(Span::styled(button, Style::default().fg(Color::Black).bg(Color::Cyan))).right_aligned());
+        let full = block.inner(area);
         frame.render_widget(block, area);
+
+        let (inner, lyrics_area) = if self.show_lyrics {
+            let halves = Layout::default()
+                .direction(ratatui::layout::Direction::Horizontal)
+                .constraints([Constraint::Percentage(55), Constraint::Percentage(45)].as_ref())
+                .split(full);
+            (halves[0], Some(halves[1]))
+        } else {
+            (full, None)
+        };
+        if let Some(lyrics_area) = lyrics_area {
+            self.draw_lyrics(frame, lyrics_area);
+        }
 
         let Some(player) = self.player.as_ref() else { return };
         let track = player.current_track().cloned();
@@ -807,6 +908,100 @@ impl Tui {
         frame.render_widget(Paragraph::new(lines).wrap(ratatui::widgets::Wrap { trim: false }), rows[6]);
     }
 
+    fn draw_lyrics(&self, frame: &mut Frame, area: Rect) {
+        use ratatui::prelude::Color;
+        use ratatui::text::{Line, Span};
+
+        let provider = match &self.lyrics {
+            Some(Ok(Some(l))) if !l.provider.is_empty() => format!(" Letra · {} ", l.provider),
+            _ => " Letra ".to_string(),
+        };
+        let block = Block::default().borders(Borders::ALL).title(provider);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+
+        let message = |text: &str| Paragraph::new(text.to_string()).style(Style::default().fg(Color::DarkGray)).wrap(ratatui::widgets::Wrap { trim: true });
+        let lyrics = match &self.lyrics {
+            None if self.lyrics_rx.is_some() => return frame.render_widget(message("Cargando letra..."), inner),
+            None => return frame.render_widget(message("No hay tema sonando."), inner),
+            Some(Err(e)) => return frame.render_widget(message(&format!("No se pudo cargar la letra: {}", e)), inner),
+            Some(Ok(None)) => return frame.render_widget(message("No hay letra para este tema."), inner),
+            Some(Ok(Some(l))) => l,
+        };
+
+        let position = self.player.as_ref().map(|p| p.position()).unwrap_or(0);
+        let current = lyrics.current_line(position);
+        let lines: Vec<Line> = lyrics
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| {
+                let text = if l.text.is_empty() { "♪".to_string() } else { l.text.clone() };
+                let style = match current {
+                    Some(c) if i == c => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                    Some(c) if i < c => Style::default().fg(Color::DarkGray),
+                    _ => Style::default().fg(Color::Gray),
+                };
+                Line::from(Span::styled(text, style))
+            })
+            .collect();
+
+        let offset = if lyrics.synced {
+            current.unwrap_or(0).saturating_sub(inner.height as usize / 3)
+        } else {
+            self.lyrics_scroll.min(lyrics.lines.len().saturating_sub(1))
+        };
+        let widget = Paragraph::new(lines).scroll((offset as u16, 0));
+        frame.render_widget(widget, inner);
+    }
+
+    fn toggle_lyrics(&mut self) {
+        self.show_lyrics = !self.show_lyrics;
+        if self.show_lyrics {
+            self.switch_tab(Tab::NowPlaying);
+            self.show_help = false;
+        }
+    }
+
+    fn update_lyrics(&mut self) {
+        if !self.show_lyrics {
+            return;
+        }
+        let uri = self
+            .player
+            .as_ref()
+            .and_then(|p| p.current_track())
+            .map(|t| t.uri.clone())
+            .unwrap_or_default();
+        if uri != self.lyrics_uri {
+            self.lyrics_uri = uri.clone();
+            self.lyrics = None;
+            self.lyrics_rx = None;
+            self.lyrics_scroll = 0;
+            let session = self.player.as_ref().and_then(|p| p.session());
+            if let (false, Some(session)) = (uri.is_empty(), session) {
+                let (tx, rx) = mpsc::channel();
+                lyrics::spawn_fetch(session, uri, tx);
+                self.lyrics_rx = Some(rx);
+            }
+        }
+
+        let Some(rx) = &self.lyrics_rx else { return };
+        match rx.try_recv() {
+            Ok((uri, result)) => {
+                self.lyrics_rx = None;
+                if uri == self.lyrics_uri {
+                    self.lyrics = Some(result);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.lyrics_rx = None;
+                self.lyrics = Some(Err("se interrumpió la descarga".to_string()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
     fn draw_notice(&self, frame: &mut Frame, area: Rect) {
         if let Some(notice) = self.player.as_ref().and_then(|p| p.backend_notice()) {
             let widget = Paragraph::new(notice)
@@ -832,6 +1027,7 @@ impl Tui {
             "  < >     : -10s / +10s",
             "  z       : Aleatorio",
             "  r       : Repetir (no/todo/tema)",
+            "  l       : Mostrar/ocultar letra",
             "  ?       : Ayuda",
             "  q       : Salir",
         ];
@@ -864,7 +1060,7 @@ impl Tui {
     }
 
     fn list_len(&self) -> usize {
-        if self.current_tab == Tab::Search { self.entries.len() } else { self.items.len() }
+        if self.current_tab == Tab::NowPlaying { self.items.len() } else { self.entries.len() }
     }
 
     fn move_cursor(&mut self, down: bool) {
@@ -879,15 +1075,11 @@ impl Tui {
                 return;
             }
             i = next;
-            if self.current_tab != Tab::Search || self.entries[i].selectable() {
+            if self.current_tab == Tab::NowPlaying || self.entries[i].selectable() {
                 self.cursor = i;
                 return;
             }
         }
-    }
-
-    fn first_selectable(&self) -> usize {
-        self.entries.iter().position(Entry::selectable).unwrap_or(0)
     }
 
     /// Manejar teclado en modo Login
@@ -926,15 +1118,23 @@ impl Tui {
         match key.code {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Esc if self.show_help => self.show_help = false,
-            KeyCode::Esc if self.current_tab == Tab::Search => self.go_back(),
+            KeyCode::Esc if self.current_tab != Tab::NowPlaying => self.go_back(),
             KeyCode::Char('?') if self.current_tab == Tab::Search => self.start_search_input(),
             KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Char('s') | KeyCode::Char('/') => self.start_search_input(),
+            KeyCode::Char('j') | KeyCode::Down if self.current_tab == Tab::NowPlaying && self.show_lyrics => {
+                self.lyrics_scroll = self.lyrics_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') | KeyCode::Up if self.current_tab == Tab::NowPlaying && self.show_lyrics => {
+                self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
+            }
             KeyCode::Char('j') | KeyCode::Down => self.move_cursor(true),
             KeyCode::Char('k') | KeyCode::Up => self.move_cursor(false),
             KeyCode::Char(' ') => self.player_mut()?.toggle_playback()?,
             KeyCode::Char('n') => self.player_mut()?.next()?,
             KeyCode::Char('z') => self.player_mut()?.toggle_shuffle()?,
+            KeyCode::Char('l') => self.toggle_lyrics(),
+            KeyCode::Enter if self.current_tab == Tab::NowPlaying => self.toggle_lyrics(),
             KeyCode::Char('r') => self.player_mut()?.cycle_repeat()?,
             KeyCode::Char('p') => self.player_mut()?.prev()?,
             KeyCode::Char('+') | KeyCode::Char('=') | KeyCode::Right => {
@@ -968,21 +1168,122 @@ impl Tui {
 
     /// Cambiar a la siguiente pestaña
     fn next_tab(&mut self) {
-        self.current_tab = match self.current_tab {
+        let next = match self.current_tab {
             Tab::Search => Tab::Playlists,
             Tab::Playlists => Tab::Liked,
             Tab::Liked => Tab::NowPlaying,
             Tab::NowPlaying => Tab::Search,
         };
-        self.cursor = if self.current_tab == Tab::Search { self.first_selectable() } else { 0 };
+        self.switch_tab(next);
         self.searching = false;
-        self.search_input.clear();
+    }
+
+    fn switch_tab(&mut self, tab: Tab) {
+        if tab == self.current_tab {
+            return;
+        }
+        let current = self.take_view();
+        self.parked.insert(self.current_tab, current);
+        self.current_tab = tab;
+        let view = self.parked.remove(&tab).unwrap_or_default();
+        self.put_view(view);
+        if self.entries.is_empty() {
+            self.load_tab();
+        }
+    }
+
+    fn take_view(&mut self) -> View {
+        View {
+            entries: std::mem::take(&mut self.entries),
+            title: std::mem::take(&mut self.entries_title),
+            back: std::mem::take(&mut self.entries_back),
+            cursor: self.cursor,
+        }
+    }
+
+    fn put_view(&mut self, view: View) {
+        self.entries = view.entries;
+        self.entries_title = view.title;
+        self.entries_back = view.back;
+        self.cursor = view.cursor;
+    }
+
+    fn with_view<R>(&mut self, tab: Tab, f: impl FnOnce(&mut View) -> R) -> R {
+        if tab == self.current_tab {
+            let mut view = self.take_view();
+            let r = f(&mut view);
+            self.put_view(view);
+            r
+        } else {
+            f(self.parked.entry(tab).or_default())
+        }
+    }
+
+    fn load_tab(&mut self) {
+        let Some(session) = self.player.as_ref().and_then(|p| p.session()) else { return };
+        match self.current_tab {
+            Tab::Playlists if self.playlists_rx.is_none() => {
+                let (tx, rx) = mpsc::channel();
+                library::spawn_playlists(session, tx);
+                self.playlists_rx = Some(rx);
+            }
+            Tab::Liked if self.tracklist_rx.is_none() => {
+                let (tx, rx) = mpsc::channel();
+                library::spawn_liked(session, tx);
+                self.tracklist_rx = Some((Tab::Liked, rx));
+            }
+            _ => {}
+        }
+    }
+
+    fn apply_playlists_result(&mut self, result: PlaylistsResult) {
+        match result {
+            Ok(list) => {
+                let n = list.len();
+                self.with_view(Tab::Playlists, |v| {
+                    v.entries = playlist_entries(list);
+                    v.title = format!("Playlists ({})", n);
+                    v.back.clear();
+                    v.cursor = 0;
+                });
+            }
+            Err(e) => {
+                log::warn!("no se pudieron cargar las playlists: {}", e);
+                self.status = Some(format!("Error al cargar playlists: {}", e));
+            }
+        }
+    }
+
+    fn apply_tracklist_result(&mut self, tab: Tab, result: TrackListResult) {
+        match result {
+            Ok(list) => {
+                let name = list.name.clone();
+                let is_root = tab == Tab::Liked && list.uri.ends_with(":collection");
+                let entries = tracklist_entries(list);
+                self.with_view(tab, |v| {
+                    if is_root {
+                        v.entries = entries;
+                        v.back.clear();
+                        v.title = name.clone();
+                    } else {
+                        let previous = std::mem::replace(&mut v.entries, entries);
+                        let title = std::mem::replace(&mut v.title, name.clone());
+                        v.back.push((previous, v.cursor, title));
+                    }
+                    v.cursor = 0;
+                });
+            }
+            Err(e) => {
+                log::warn!("no se pudo cargar la lista: {}", e);
+                self.status = Some(format!("Error al cargar la lista: {}", e));
+            }
+        }
     }
 
     /// Seleccionar elemento actual
     fn select_item(&mut self) -> Result<()> {
         self.clamp_cursor();
-        if self.current_tab == Tab::Search {
+        if self.current_tab != Tab::NowPlaying {
             return self.select_entry();
         }
         if self.items.is_empty() {
@@ -1039,6 +1340,17 @@ impl Tui {
                 self.player_mut()?.play_context(&uri)?;
                 self.status = Some(format!("▶ {}", label));
             }
+            Entry::Playlist(p) => {
+                let session = self
+                    .player
+                    .as_ref()
+                    .and_then(|pl| pl.session())
+                    .ok_or_else(|| anyhow::anyhow!("sin sesión de Spotify"))?;
+                let (tx, rx) = mpsc::channel();
+                self.status = Some(format!("Cargando {}...", p.name));
+                library::spawn_playlist(session, p, tx);
+                self.tracklist_rx = Some((self.current_tab, rx));
+            }
             Entry::Artist(a) => {
                 let session = self.player.as_ref().and_then(|p| p.session());
                 let (tx, rx) = mpsc::channel();
@@ -1055,10 +1367,12 @@ impl Tui {
             Ok(page) => {
                 let name = page.artist.name.clone();
                 let entries = artist_entries(page);
-                let previous = std::mem::replace(&mut self.entries, entries);
-                let title = std::mem::replace(&mut self.entries_title, name.clone());
-                self.entries_back.push((previous, self.cursor, title));
-                self.cursor = 0;
+                self.with_view(Tab::Search, |v| {
+                    let previous = std::mem::replace(&mut v.entries, entries);
+                    let title = std::mem::replace(&mut v.title, name.clone());
+                    v.back.push((previous, v.cursor, title));
+                    v.cursor = 0;
+                });
                 self.status = Some(format!("{} · {} para reproducir", name, if self.osk { "A" } else { "Enter" }));
             }
             Err(e) => {
@@ -1107,10 +1421,14 @@ impl Tui {
                         if self.osk { "A" } else { "Enter" }
                     )
                 });
-                self.entries = search_entries(results);
-                self.entries_title = format!("Resultados: {}", self.search_input.trim());
-                self.entries_back.clear();
-                self.cursor = self.first_selectable();
+                let entries = search_entries(results);
+                let title = format!("Resultados: {}", self.search_input.trim());
+                self.with_view(Tab::Search, |v| {
+                    v.cursor = v_first_selectable(&entries);
+                    v.entries = entries;
+                    v.title = title;
+                    v.back.clear();
+                });
             }
             Err(e) => {
                 log::warn!("búsqueda fallida: {}", e);
@@ -1124,7 +1442,7 @@ impl Tui {
     }
 
     fn start_search_input(&mut self) {
-        self.current_tab = Tab::Search;
+        self.switch_tab(Tab::Search);
         self.searching = true;
         self.show_help = false;
         self.osk_row = 0;
@@ -1467,5 +1785,54 @@ mod tests {
         press(&mut tui, KeyCode::Esc);
         assert_eq!(tui.entries, before);
         assert!(tui.entries_back.is_empty());
+    }
+
+    fn summary(name: &str) -> PlaylistSummary {
+        PlaylistSummary { uri: format!("spotify:playlist:{}", name), name: name.into(), length: 3, owner: String::new() }
+    }
+
+    #[test]
+    fn tabs_keep_their_own_lists() {
+        let mut tui = osk_tui();
+        tui.searching = false;
+        tui.apply_search_result(Ok(SearchResults { artists: vec![artist("a")], ..Default::default() }));
+        tui.apply_playlists_result(Ok(vec![summary("p1"), summary("p2")]));
+        assert_eq!(tui.current_tab, Tab::Search);
+        assert_eq!(tui.entries.len(), 2);
+        tui.next_tab();
+        assert_eq!(tui.current_tab, Tab::Playlists);
+        assert_eq!(tui.entries_title, "Playlists (2)");
+        assert!(matches!(&tui.entries[1], Entry::Playlist(p) if p.name == "p2"));
+        tui.move_cursor(true);
+        assert_eq!(tui.cursor, 1);
+        tui.next_tab();
+        tui.next_tab();
+        tui.next_tab();
+        assert_eq!(tui.current_tab, Tab::Search);
+        assert!(matches!(&tui.entries[1], Entry::Artist(_)));
+        tui.next_tab();
+        assert_eq!(tui.cursor, 1);
+    }
+
+    #[test]
+    fn playlist_tracks_push_page_and_liked_replaces_root() {
+        let mut tui = osk_tui();
+        tui.searching = false;
+        tui.switch_tab(Tab::Playlists);
+        tui.apply_playlists_result(Ok(vec![summary("p1")]));
+        let track = TrackHit { uri: "spotify:track:t".into(), name: "T".into(), artists: "B".into(), duration_ms: 1 };
+        tui.apply_tracklist_result(Tab::Playlists, Ok(TrackList { uri: "spotify:playlist:p1".into(), name: "p1".into(), tracks: vec![track.clone()] }));
+        assert_eq!(tui.entries_title, "p1");
+        assert!(matches!(&tui.entries[0], Entry::PlayContext { uri, .. } if uri == "spotify:playlist:p1"));
+        assert_eq!(tui.entries[1], Entry::Header("Temas (1)".into()));
+        press(&mut tui, KeyCode::Esc);
+        assert_eq!(tui.entries_title, "Playlists (1)");
+
+        tui.apply_tracklist_result(Tab::Liked, Ok(TrackList { uri: "spotify:user:u:collection".into(), name: "Liked Songs".into(), tracks: vec![track] }));
+        assert_eq!(tui.entries_title, "Playlists (1)");
+        tui.switch_tab(Tab::Liked);
+        assert_eq!(tui.entries_title, "Liked Songs");
+        assert!(tui.entries_back.is_empty());
+        assert_eq!(tui.entries.len(), 3);
     }
 }

@@ -4,7 +4,9 @@ mod pixelart;
 mod player;
 mod soloist;
 mod api;
+mod library;
 mod login;
+mod lyrics;
 mod tui;
 
 use anyhow::Result;
