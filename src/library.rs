@@ -168,20 +168,22 @@ pub async fn liked(session: &Session) -> Result<TrackList> {
     let uri = liked_uri(session);
     let ctx = session.spclient().get_context(&uri).await?;
     let mut uris: Vec<String> = Vec::new();
-    let mut next_pages: Vec<String> = Vec::new();
+    let mut next_pages: std::collections::VecDeque<String> = std::collections::VecDeque::new();
     for page in &ctx.pages {
         uris.extend(page.tracks.iter().map(|t| t.uri().to_string()));
         if page.tracks.is_empty() && !page.page_url().is_empty() {
-            next_pages.push(page.page_url().to_string());
+            next_pages.push_back(page.page_url().to_string());
         }
         if !page.next_page_url().is_empty() {
-            next_pages.push(page.next_page_url().to_string());
+            next_pages.push_back(page.next_page_url().to_string());
         }
     }
     let mut fetched = 0;
-    while let Some(url) = next_pages.pop() {
+    let mut truncated = false;
+    while let Some(url) = next_pages.pop_front() {
         if fetched >= MAX_CONTEXT_PAGES {
             log::warn!("Liked: se cortó en {} páginas", MAX_CONTEXT_PAGES);
+            truncated = true;
             break;
         }
         fetched += 1;
@@ -191,11 +193,12 @@ pub async fn liked(session: &Session) -> Result<TrackList> {
             protobuf_json_mapping::parse_from_str(std::str::from_utf8(&bytes)?)?;
         uris.extend(page.tracks.iter().map(|t| t.uri().to_string()));
         if !page.next_page_url().is_empty() {
-            next_pages.push(page.next_page_url().to_string());
+            next_pages.push_front(page.next_page_url().to_string());
         }
     }
     uris.retain(|u| u.starts_with("spotify:track:"));
-    Ok(TrackList { uri, name: "Liked Songs".to_string(), tracks: tracks_metadata(session, &uris).await? })
+    let name = if truncated { "Liked Songs (incompleta)" } else { "Liked Songs" };
+    Ok(TrackList { uri, name: name.to_string(), tracks: tracks_metadata(session, &uris).await? })
 }
 
 async fn tracks_metadata(session: &Session, uris: &[String]) -> Result<Vec<TrackHit>> {

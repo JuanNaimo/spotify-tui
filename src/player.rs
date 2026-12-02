@@ -299,6 +299,7 @@ impl PlayerManager {
     pub fn set_queue(&mut self, tracks: Vec<TrackInfo>) {
         self.queue = tracks;
         self.queue_pos = 0;
+        self.queued_ahead = 0;
     }
 
     fn play_from_queue(&mut self, pos: usize) -> Result<()> {
@@ -411,12 +412,18 @@ impl PlayerManager {
             self.play_from_queue(self.queue_pos - 1)?;
             Ok(None)
         } else {
+            if let Some(s) = &self.soloist {
+                s.seek(0);
+            }
             Ok(Some(FIRST.to_string()))
         }
     }
 
     /// Ajustar volumen (0-65535)
     pub fn set_volume(&mut self, volume: u16) -> Result<()> {
+        if let Some(s) = &self.soloist {
+            s.ready()?;
+        }
         self.volume.set(volume);
         if let Some(s) = &self.soloist {
             s.set_volume(self.volume_pct());
@@ -487,7 +494,8 @@ impl PlayerManager {
         if let Some(v) = st.volume {
             self.volume.set((v.min(100) * 655) as u16);
         }
-        if !st.uri.is_empty() {
+        let stale = self.expected_uri.as_deref().is_some_and(|e| !self.seen_expected && st.uri != e);
+        if !st.uri.is_empty() && !stale {
             let track = self.current_track.get_or_insert_with(TrackInfo::default);
             if track.uri != st.uri || !st.title.is_empty() {
                 track.uri = st.uri.clone();
@@ -745,6 +753,22 @@ mod tests {
         assert!(!finished_in_place("paused", 120_000, 120_000, 234_000));
         assert!(!finished_in_place("paused", 0, 100_000, 234_000));
         assert!(!finished_in_place("playing", 0, 232_106, 234_000));
+    }
+
+    #[test]
+    fn new_queue_forgets_previously_enqueued_offset() {
+        let config = crate::config::Config::default();
+        let mut player = PlayerManager::new(&config).unwrap();
+        let t = |n: &str| TrackInfo { uri: format!("spotify:track:{}", n), title: n.into(), ..Default::default() };
+        player.debug_set_local_queue(vec![t("a"), t("b")], 0);
+        player.add_to_queue(t("x")).unwrap();
+        player.add_to_queue(t("y")).unwrap();
+        assert_eq!(player.queued_ahead, 2);
+        player.set_queue(vec![t("c"), t("d"), t("e")]);
+        player.expected_uri = Some("spotify:track:c".into());
+        player.add_to_queue(t("z")).unwrap();
+        let titles: Vec<String> = player.queue_view().into_iter().map(|t| t.title).collect();
+        assert_eq!(titles, vec!["z", "d", "e"]);
     }
 
     #[test]

@@ -235,6 +235,7 @@ pub struct Tui {
     lyrics_rx: Option<mpsc::Receiver<(String, LyricsResult)>>,
     lyrics_scroll: usize,
     cover_url: String,
+    cover_failed: bool,
     cover_rx: Option<mpsc::Receiver<(String, std::result::Result<image::DynamicImage, String>)>>,
     liked_rx: Option<mpsc::Receiver<TrackListResult>>,
     pending_credentials: Option<Credentials>,
@@ -391,6 +392,7 @@ impl Tui {
             lyrics_rx: None,
             lyrics_scroll: 0,
             cover_url: String::new(),
+            cover_failed: false,
             cover_rx: None,
             liked_rx: None,
             pending_credentials: None,
@@ -1039,7 +1041,11 @@ impl Tui {
             if let (Some(cover), Some((n, scale))) = (self.cover.as_mut(), pixelart::layout(cover_area)) {
                 frame.render_widget(PixelArtWidget { pixels: cover.grid(n), n, scale, ascii: self.ascii }, cover_area);
             } else {
-                let placeholder = if track.as_ref().is_some_and(|t| !t.cover_url.is_empty()) { "Cargando portada..." } else { "♪" };
+                let placeholder = match track.as_ref() {
+                    Some(t) if !t.cover_url.is_empty() && self.cover_failed => "Sin portada",
+                    Some(t) if !t.cover_url.is_empty() => "Cargando portada...",
+                    _ => "♪",
+                };
                 let widget = Paragraph::new(placeholder)
                     .alignment(ratatui::layout::Alignment::Center)
                     .block(Block::default().borders(Borders::ALL))
@@ -1364,11 +1370,14 @@ impl Tui {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Esc if self.show_help => self.show_help = false,
             KeyCode::Esc if self.current_tab != Tab::NowPlaying => self.go_back(),
-            KeyCode::Char('?') if self.current_tab == Tab::Search => self.start_search_input(),
             KeyCode::Char('?') => self.show_help = !self.show_help,
             KeyCode::Char('s') | KeyCode::Char('/') => self.start_search_input(),
             KeyCode::Char('j') | KeyCode::Down if self.current_tab == Tab::NowPlaying && self.show_lyrics => {
-                self.lyrics_scroll = self.lyrics_scroll.saturating_add(1);
+                let max = match &self.lyrics {
+                    Some(Ok(Some(l))) => l.lines.len().saturating_sub(1),
+                    _ => 0,
+                };
+                self.lyrics_scroll = (self.lyrics_scroll + 1).min(max);
             }
             KeyCode::Char('k') | KeyCode::Up if self.current_tab == Tab::NowPlaying && self.show_lyrics => {
                 self.lyrics_scroll = self.lyrics_scroll.saturating_sub(1);
@@ -1969,6 +1978,7 @@ impl Tui {
             .unwrap_or_default();
         if wanted != self.cover_url {
             self.cover_url = wanted.clone();
+            self.cover_failed = false;
             self.cover = None;
             self.cover_rx = None;
             if !wanted.is_empty() {
@@ -1982,14 +1992,25 @@ impl Tui {
         }
 
         let Some(rx) = &self.cover_rx else { return };
-        let Ok((url, result)) = rx.try_recv() else { return };
+        let (url, result) = match rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.cover_rx = None;
+                self.cover_failed = true;
+                return;
+            }
+        };
         self.cover_rx = None;
         if url != self.cover_url {
             return;
         }
         match result {
             Ok(img) => self.cover = Some(PixelArt::new(img)),
-            Err(e) => log::warn!("no se pudo bajar la portada: {}", e),
+            Err(e) => {
+                log::warn!("no se pudo bajar la portada: {}", e);
+                self.cover_failed = true;
+            }
         }
     }
 
