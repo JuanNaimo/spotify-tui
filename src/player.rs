@@ -503,8 +503,18 @@ impl PlayerManager {
 
         let Some(expected) = self.expected_uri.clone() else { return };
         if st.uri == expected && st.status != "idle" {
+            let pos = st.position_now();
+            if self.seen_expected && finished_in_place(&st.status, pos, self.last_position, self.current_duration_hint()) {
+                self.seen_expected = false;
+                if self.queue_pos + 1 < self.queue.len() {
+                    let _ = self.play_from_queue(self.queue_pos + 1);
+                } else {
+                    self.expected_uri = None;
+                }
+                return;
+            }
             self.seen_expected = true;
-            self.last_position = st.position_now();
+            self.last_position = pos;
             if st.duration_ms > 0 {
                 if let Some(t) = self.queue.get_mut(self.queue_pos) {
                     t.duration_ms = st.duration_ms;
@@ -689,6 +699,10 @@ impl PlayerManager {
     }
 }
 
+fn finished_in_place(status: &str, pos: u32, last_position: u32, duration: u32) -> bool {
+    status == "paused" && pos < 1000 && last_position.saturating_add(5000) >= duration
+}
+
 impl Drop for PlayerManager {
     fn drop(&mut self) {
         if let Some(player) = self.player.take() {
@@ -723,6 +737,14 @@ mod tests {
         assert_eq!(player.backend_notice().as_deref(), Some("Sin audio: no se pudo ejecutar Soloist ('soloist')"));
         let err = player.play().unwrap_err().to_string();
         assert!(err.starts_with("Sin audio"), "{}", err);
+    }
+
+    #[test]
+    fn detects_track_that_ended_in_place() {
+        assert!(finished_in_place("paused", 0, 232_106, 234_000));
+        assert!(!finished_in_place("paused", 120_000, 120_000, 234_000));
+        assert!(!finished_in_place("paused", 0, 100_000, 234_000));
+        assert!(!finished_in_place("playing", 0, 232_106, 234_000));
     }
 
     #[test]
