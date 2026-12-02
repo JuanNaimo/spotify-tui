@@ -179,17 +179,17 @@ where
 {
     let country = session.country();
     let market = if country.len() == 2 { country } else { DEFAULT_MARKET.to_string() };
-    match session_token(session).await {
-        Ok(token) => match f(token, market.clone()).await {
+    if let Some((id, secret)) = fallback {
+        let first = match client_credentials_token(&id, &secret).await {
+            Ok(token) => f(token, market.clone()).await,
+            Err(e) => Err(e),
+        };
+        match first {
             Ok(v) => return Ok(v),
-            Err(e) if fallback.is_none() => return Err(e),
-            Err(e) => log::warn!("Web API con token de sesión falló: {}", e),
-        },
-        Err(e) if fallback.is_none() => return Err(e),
-        Err(e) => log::warn!("{}", e),
+            Err(e) => log::warn!("Web API con client credentials falló: {}", e),
+        }
     }
-    let (id, secret) = fallback.expect("fallback comprobado arriba");
-    let token = client_credentials_token(&id, &secret).await?;
+    let token = session_token(session).await?;
     f(token, market).await
 }
 
