@@ -236,6 +236,7 @@ pub struct Tui {
     lyrics_scroll: usize,
     cover_url: String,
     cover_failed: bool,
+    config_error: Option<String>,
     cover_rx: Option<mpsc::Receiver<(String, std::result::Result<image::DynamicImage, String>)>>,
     liked_rx: Option<mpsc::Receiver<TrackListResult>>,
     pending_credentials: Option<Credentials>,
@@ -243,6 +244,8 @@ pub struct Tui {
     pad_rx: Option<mpsc::Receiver<PadEvent>>,
     pad_held: Option<(KeyCode, Instant)>,
 }
+
+pub static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
 /// Filas de letras del teclado en pantalla; debajo va la fila de acciones
 const OSK_ROWS: [&str; 4] = ["abcdefghij", "klmnopqrst", "uvwxyzñ012", "3456789.-'"];
@@ -393,6 +396,7 @@ impl Tui {
             lyrics_scroll: 0,
             cover_url: String::new(),
             cover_failed: false,
+            config_error: None,
             cover_rx: None,
             liked_rx: None,
             pending_credentials: None,
@@ -400,6 +404,14 @@ impl Tui {
             pad_rx: None,
             pad_held: None,
         }
+    }
+
+    pub fn set_config_error(&mut self, msg: String) {
+        self.config_error = Some(msg);
+    }
+
+    fn footer_status(&self) -> Option<&str> {
+        self.status.as_deref().or(self.config_error.as_deref())
     }
 
     pub fn login_with(&mut self, credentials: Credentials) {
@@ -519,6 +531,9 @@ impl Tui {
             })?;
 
             // Verificar eventos (única lectura, sin descartar nada)
+            if SHUTDOWN.load(Ordering::Relaxed) {
+                break;
+            }
             if event::poll(tick_rate)? {
                 let ev = event::read()?;
                 match ev {
@@ -685,7 +700,7 @@ impl Tui {
         let controls = self.controls_hint();
         let width = area.width.max(1) as usize;
         let controls_rows = controls.chars().count().div_ceil(width).clamp(1, 3) as u16;
-        let status_rows = u16::from(self.status.is_some());
+        let status_rows = u16::from(self.footer_status().is_some());
 
         // Layout principal
         let chunks = Layout::default()
@@ -728,8 +743,8 @@ impl Tui {
         }
 
         // Footer con estado
-        if let Some(status) = &self.status {
-            let status_widget = Paragraph::new(status.as_str())
+        if let Some(status) = self.footer_status() {
+            let status_widget = Paragraph::new(status)
                 .style(Style::default().fg(ratatui::prelude::Color::Yellow));
             frame.render_widget(status_widget, chunks[2]);
         }
@@ -800,8 +815,8 @@ impl Tui {
             }
         }
         lines.push(ratatui::text::Line::raw(""));
-        if let Some(ref status) = self.status {
-            lines.push(ratatui::text::Line::styled(status.clone(), Style::default().fg(Color::Red)));
+        if let Some(status) = self.footer_status() {
+            lines.push(ratatui::text::Line::styled(status.to_string(), Style::default().fg(Color::Red)));
             lines.push(ratatui::text::Line::raw(""));
         }
         lines.push(ratatui::text::Line::styled("Esc/q: salir", dim));

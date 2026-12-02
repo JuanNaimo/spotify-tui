@@ -80,6 +80,9 @@ pub struct PlayerManager {
     last_position: u32,
     queued_ahead: usize,
     backend_error: Option<String>,
+    cache_dir: Option<std::path::PathBuf>,
+    reconnect_rx: Option<std::sync::mpsc::Receiver<Result<Session>>>,
+    next_session_check: std::time::Instant,
 }
 
 impl PlayerManager {
@@ -102,18 +105,17 @@ impl PlayerManager {
             last_position: 0,
             queued_ahead: 0,
             backend_error: None,
+            cache_dir: None,
+            reconnect_rx: None,
+            next_session_check: std::time::Instant::now(),
         })
     }
 
     /// Iniciar sesión con credenciales
     pub fn login(&mut self, credentials: Credentials, cache_dir: &std::path::Path) -> Result<()> {
         // Mismo layout de cache que auth.rs para que vean los mismos tokens
-        let cache = Cache::new(
-            Some(cache_dir.join("cache")),
-            Some(cache_dir.join("credentials")),
-            None,
-            None,
-        )?;
+        let cache = make_cache(cache_dir)?;
+        self.cache_dir = Some(cache_dir.to_path_buf());
 
         let session_config = SessionConfig {
             // Mismo device_id que el anuncio de Spotify Connect (login.rs)
@@ -452,6 +454,7 @@ impl PlayerManager {
 
     /// Procesar eventos pendientes del player (llamar en el loop de la TUI)
     pub fn poll_events(&mut self) {
+        self.check_session();
         if self.soloist.is_some() {
             self.poll_soloist();
             return;
@@ -537,6 +540,66 @@ impl PlayerManager {
                 self.expected_uri = None;
             }
         }
+    }
+
+    fn check_session(&mut self) {
+        if let Some(rx) = &self.reconnect_rx {
+            match rx.try_recv() {
+                Ok(Ok(session)) => {
+                    log::info!("sesión de Spotify reconectada");
+                    self.session = Some(session);
+                    self.reconnect_rx = None;
+                }
+                Ok(Err(e)) => {
+                    log::warn!("no se pudo reconectar la sesión: {}", e);
+                    self.reconnect_rx = None;
+                    self.next_session_check = std::time::Instant::now() + std::time::Duration::from_secs(30);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.reconnect_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            return;
+        }
+        let now = std::time::Instant::now();
+        if now < self.next_session_check {
+            return;
+        }
+        self.next_session_check = now + std::time::Duration::from_secs(5);
+        if !self.session.as_ref().is_some_and(|s| s.is_invalid()) {
+            return;
+        }
+        let Some(dir) = self.cache_dir.clone() else { return };
+        let Some(credentials) = make_cache(&dir).ok().and_then(|c| c.credentials()) else {
+            log::warn!("sesión inválida y sin credenciales guardadas para reconectar");
+            return;
+        };
+        log::warn!("la sesión de Spotify se cayó, reconectando...");
+        let session_config = SessionConfig {
+            device_id: crate::login::device_id(&self.config.device_name),
+            ..SessionConfig::default()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(Err(e.into()));
+                    return;
+                }
+            };
+            let result = rt.block_on(async move {
+                let cache = make_cache(&dir)?;
+                let session = Session::new(session_config, Some(cache));
+                session.connect(credentials, true).await?;
+                Ok(session)
+            });
+            let ok = result.is_ok();
+            let _ = tx.send(result);
+            if ok {
+                rt.block_on(std::future::pending::<()>());
+            }
+        });
+        self.reconnect_rx = Some(rx);
     }
 
     fn current_duration_hint(&self) -> u32 {
@@ -705,6 +768,10 @@ impl PlayerManager {
     pub fn is_connected(&self) -> bool {
         self.connected
     }
+}
+
+fn make_cache(dir: &std::path::Path) -> Result<Cache> {
+    Ok(Cache::new(Some(dir.join("cache")), Some(dir.join("credentials")), None, None)?)
 }
 
 fn finished_in_place(status: &str, pos: u32, last_position: u32, duration: u32) -> bool {

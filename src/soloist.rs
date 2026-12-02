@@ -406,7 +406,7 @@ impl Soloist {
     }
 
     pub fn set_volume(&self, pct: u32) {
-        if !self.state.lock().unwrap().logged_in {
+        if self.ready().is_err() {
             return;
         }
         let mut msg = command("set_volume");
@@ -462,36 +462,71 @@ async fn run(port_file: PathBuf, mut rx: UnboundedReceiver<Value>, state: Arc<Mu
         return;
     };
     let url = format!("ws://127.0.0.1:{}", port);
-    let mut ws = None;
-    for _ in 0..10 {
-        match tokio_tungstenite::connect_async(url.as_str()).await {
-            Ok((s, _)) => {
-                ws = Some(s);
-                break;
+    loop {
+        let Some(ws) = connect(&url).await else {
+            set_error(format!("no se pudo conectar a Soloist en {}", url));
+            if !idle_until_retry(&mut rx, Duration::from_secs(2)).await {
+                return;
             }
+            continue;
+        };
+        log::info!("Soloist: conectado a {}", url);
+        {
+            let mut st = state.lock().unwrap();
+            st.connected = true;
+            st.error = None;
+        }
+        if !session(ws, &mut rx, &state).await {
+            return;
+        }
+        state.lock().unwrap().logged_in = false;
+        set_error("se cortó la conexión con Soloist, reconectando...".to_string());
+        if !idle_until_retry(&mut rx, Duration::from_secs(1)).await {
+            return;
+        }
+    }
+}
+
+type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn connect(url: &str) -> Option<Ws> {
+    for _ in 0..10 {
+        match tokio_tungstenite::connect_async(url).await {
+            Ok((s, _)) => return Some(s),
             Err(e) => {
                 log::debug!("Soloist: reintentando conexión a {}: {}", url, e);
                 tokio::time::sleep(Duration::from_millis(300)).await;
             }
         }
     }
-    let Some(ws) = ws else {
-        set_error(format!("no se pudo conectar a Soloist en {}", url));
-        return;
-    };
-    log::info!("Soloist: conectado a {}", url);
-    state.lock().unwrap().connected = true;
+    None
+}
 
+async fn idle_until_retry(rx: &mut UnboundedReceiver<Value>, wait: Duration) -> bool {
+    let deadline = tokio::time::sleep(wait);
+    tokio::pin!(deadline);
+    loop {
+        tokio::select! {
+            _ = &mut deadline => return true,
+            cmd = rx.recv() => {
+                if cmd.is_none() {
+                    return false;
+                }
+            }
+        }
+    }
+}
+
+async fn session(ws: Ws, rx: &mut UnboundedReceiver<Value>, state: &Arc<Mutex<SoloistState>>) -> bool {
     let (mut sink, mut stream) = ws.split();
     let _ = sink.send(Message::Text(command("get_auth_state").to_string().into())).await;
-
     loop {
         tokio::select! {
             cmd = rx.recv() => {
-                let Some(cmd) = cmd else { break };
+                let Some(cmd) = cmd else { return false };
                 log::debug!("Soloist <- {}", cmd);
                 if sink.send(Message::Text(cmd.to_string().into())).await.is_err() {
-                    break;
+                    return true;
                 }
             }
             msg = stream.next() => match msg {
@@ -508,12 +543,11 @@ async fn run(port_file: PathBuf, mut rx: UnboundedReceiver<Value>, state: Arc<Mu
                         let _ = sink.send(Message::Text(command("get_state").to_string().into())).await;
                     }
                 }
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => return true,
                 Some(Ok(_)) => {}
             }
         }
     }
-    set_error("se cortó la conexión con Soloist".to_string());
 }
 
 #[cfg(test)]

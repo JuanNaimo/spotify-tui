@@ -53,7 +53,13 @@ async fn main() -> Result<()> {
     info!("spoty-tui iniciando...");
 
     // Cargar configuración
-    let config = config::load_config()?;
+    let (config, config_error) = match config::load_config() {
+        Ok(c) => (c, None),
+        Err(e) => {
+            log::error!("config.toml inválido: {:#}", e);
+            (config::Config::default(), Some(format!("Error en config.toml: {:#}", e)))
+        }
+    };
     // No loguear el config completo porque contiene client_secret en plaintext
     
     // Crear auth manager
@@ -81,6 +87,10 @@ async fn main() -> Result<()> {
 
     // Crear y ejecutar TUI
     let mut tui = tui::Tui::new(&config, None, api, config_dir.clone());
+    if let Some(msg) = config_error {
+        tui.set_config_error(msg);
+    }
+    watch_shutdown_signals();
     if let Some(credentials) = cached {
         tui.login_with(credentials);
     }
@@ -116,6 +126,22 @@ mod tests {
         assert_eq!(args.config_dir, Some("/tmp/test".to_string()));
     }
 }
+
+#[cfg(unix)]
+fn watch_shutdown_signals() {
+    use tokio::signal::unix::{signal, SignalKind};
+    for kind in [SignalKind::terminate(), SignalKind::hangup()] {
+        if let Ok(mut sig) = signal(kind) {
+            tokio::spawn(async move {
+                sig.recv().await;
+                tui::SHUTDOWN.store(true, std::sync::atomic::Ordering::Relaxed);
+            });
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn watch_shutdown_signals() {}
 
 /// Logger mínimo que escribe al archivo de log (stdout pertenece a la TUI)
 fn simple_logger(file: std::fs::File) {
