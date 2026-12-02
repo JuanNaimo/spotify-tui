@@ -27,6 +27,11 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = Args::parse();
+    if let Some(dir) = &args.config_dir {
+        std::env::set_var("SPOTY_CONFIG_DIR", dir);
+    }
+
     // Configurar logging
     let config_dir = config::config_dir()?;
     let log_path = config_dir.join("spoty-tui.log");
@@ -45,9 +50,6 @@ async fn main() -> Result<()> {
 
     info!("spoty-tui iniciando...");
 
-    // Parsear argumentos
-    let args = Args::parse();
-
     // Cargar configuración
     let config = config::load_config()?;
     // No loguear el config completo porque contiene client_secret en plaintext
@@ -56,20 +58,15 @@ async fn main() -> Result<()> {
     let mut auth = auth::AuthManager::new()?;
     
     // Login 100% dentro de la TUI:
-    // - con credenciales cacheadas -> login previo a la TUI (modo Main directo)
+    // - con credenciales cacheadas -> la TUI inicia sesión en segundo plano
     // - sin credenciales -> la TUI arranca en modo Login
     let cached = auth.load_cached_credentials()?;
 
-    let player_opt: Option<player::PlayerManager> = if let Some(credentials) = cached {
-        let mut player = player::PlayerManager::new(&config)?;
-        player.login(credentials, config_dir.as_path())?;
-        player.set_volume((config.initial_volume.min(100) * 655) as u16)?;
-        info!("Sesión iniciada con librespot desde cache");
-        Some(player)
+    if cached.is_some() {
+        info!("Credenciales cacheadas: la TUI inicia sesión en segundo plano");
     } else {
         info!("Sin credenciales cacheadas: la TUI mostrará la pantalla de login");
-        None
-    };
+    }
 
     info!("Audio configurado en dispositivo: {}", config.alsa_device);
 
@@ -81,7 +78,10 @@ async fn main() -> Result<()> {
     }
 
     // Crear y ejecutar TUI
-    let mut tui = tui::Tui::new(&config, player_opt, api, config_dir.clone());
+    let mut tui = tui::Tui::new(&config, None, api, config_dir.clone());
+    if let Some(credentials) = cached {
+        tui.login_with(credentials);
+    }
 
     // Verificar tamaño mínimo de terminal
     let size = term_size::dimensions().unwrap_or((80, 24));

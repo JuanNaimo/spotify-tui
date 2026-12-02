@@ -230,6 +230,8 @@ pub struct Tui {
     lyrics_scroll: usize,
     cover_url: String,
     cover_rx: Option<mpsc::Receiver<(String, std::result::Result<image::DynamicImage, String>)>>,
+    liked_rx: Option<mpsc::Receiver<TrackListResult>>,
+    pending_credentials: Option<Credentials>,
 }
 
 /// Filas de letras del teclado en pantalla; debajo va la fila de acciones
@@ -315,7 +317,13 @@ impl Tui {
             lyrics_scroll: 0,
             cover_url: String::new(),
             cover_rx: None,
+            liked_rx: None,
+            pending_credentials: None,
         }
+    }
+
+    pub fn login_with(&mut self, credentials: Credentials) {
+        self.pending_credentials = Some(credentials);
     }
 
     /// Arrancar Spotify Connect en segundo plano y dejar listo el canal de
@@ -396,7 +404,10 @@ impl Tui {
         let tick_rate = Duration::from_millis(100);
 
         if self.mode == TuiMode::Login {
-            self.start_login_listeners();
+            match self.pending_credentials.take() {
+                Some(credentials) => self.start_session(credentials),
+                None => self.start_login_listeners(),
+            }
         }
 
         loop {
@@ -497,6 +508,17 @@ impl Tui {
                         self.apply_tracklist_result(tab, result);
                     }
                     Err(mpsc::TryRecvError::Disconnected) => self.tracklist_rx = None,
+                    Err(mpsc::TryRecvError::Empty) => {}
+                }
+            }
+
+            if let Some(rx) = &self.liked_rx {
+                match rx.try_recv() {
+                    Ok(result) => {
+                        self.liked_rx = None;
+                        self.apply_tracklist_result(Tab::Liked, result);
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => self.liked_rx = None,
                     Err(mpsc::TryRecvError::Empty) => {}
                 }
             }
@@ -806,7 +828,8 @@ impl Tui {
         };
         if self.entries.is_empty() {
             let loading = self.tracklist_rx.as_ref().is_some_and(|(t, _)| *t == self.current_tab)
-                || (self.current_tab == Tab::Playlists && self.playlists_rx.is_some());
+                || (self.current_tab == Tab::Playlists && self.playlists_rx.is_some())
+                || (self.current_tab == Tab::Liked && self.liked_rx.is_some());
             let text = if loading {
                 "Cargando..."
             } else {
@@ -1299,10 +1322,10 @@ impl Tui {
                 library::spawn_playlists(session, tx);
                 self.playlists_rx = Some(rx);
             }
-            Tab::Liked if self.tracklist_rx.is_none() => {
+            Tab::Liked if self.liked_rx.is_none() => {
                 let (tx, rx) = mpsc::channel();
                 library::spawn_liked(session, tx);
-                self.tracklist_rx = Some((Tab::Liked, rx));
+                self.liked_rx = Some(rx);
             }
             _ => {}
         }
@@ -2072,4 +2095,5 @@ mod tests {
         assert_eq!(tui.entries.len(), 4);
         assert!(matches!(&tui.entries[0], Entry::QueueItem { index: 0, track } if track.name == "x"));
     }
+
 }

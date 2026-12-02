@@ -244,5 +244,5 @@ async fn tracks_metadata(session: &Session, uris: &[String]) -> Result<Vec<Track
             }
         }
     }
-    Ok(uris.iter().filter_map(|u| found.remove(u)).collect())
+    Ok(uris.iter().filter_map(|u| found.get(u).cloned()).collect())
 }

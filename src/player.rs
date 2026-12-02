@@ -79,6 +79,7 @@ pub struct PlayerManager {
     seen_expected: bool,
     last_position: u32,
     queued_ahead: usize,
+    backend_error: Option<String>,
 }
 
 impl PlayerManager {
@@ -100,6 +101,7 @@ impl PlayerManager {
             seen_expected: false,
             last_position: 0,
             queued_ahead: 0,
+            backend_error: None,
         })
     }
 
@@ -196,7 +198,13 @@ impl PlayerManager {
         let Some((player, channel)) = audio else {
             let bin = self.config.soloist_bin.clone().unwrap_or_else(|| "soloist".to_string());
             let key = self.config.soloist_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-            self.soloist = Some(Soloist::spawn(&bin, key, &self.config.device_name, cache_dir, self.volume_pct())?);
+            match Soloist::spawn(&bin, key, &self.config.device_name, cache_dir, self.volume_pct()) {
+                Ok(s) => self.soloist = Some(s),
+                Err(e) => {
+                    log::error!("Soloist: {:#}", e);
+                    self.backend_error = Some(format!("Sin audio: {:#}", e));
+                }
+            }
             return Ok(());
         };
 
@@ -272,7 +280,7 @@ impl PlayerManager {
         let player = self
             .player
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Player no inicializado. Llamar a login() primero"))?;
+            .ok_or_else(|| self.no_player())?;
         let info = TrackInfo {
             uri: uri.to_string(),
             title: title.unwrap_or_default(),
@@ -315,7 +323,7 @@ impl PlayerManager {
         let player = self
             .player
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Player no inicializado"))?;
+            .ok_or_else(|| self.no_player())?;
         if pos >= self.queue.len() {
             anyhow::bail!("Fin de la cola");
         }
@@ -338,7 +346,7 @@ impl PlayerManager {
         }
         self.player
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Player no inicializado"))?
+            .ok_or_else(|| self.no_player())?
             .play();
         self.state = PlayerState::Playing;
         Ok(())
@@ -354,7 +362,7 @@ impl PlayerManager {
         }
         self.player
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Player no inicializado"))?
+            .ok_or_else(|| self.no_player())?
             .pause();
         self.state = PlayerState::Paused;
         Ok(())
@@ -430,7 +438,7 @@ impl PlayerManager {
         }
         self.player
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("Player no inicializado"))?
+            .ok_or_else(|| self.no_player())?
             .seek(position_ms);
         Ok(())
     }
@@ -631,7 +639,17 @@ impl PlayerManager {
     }
 
     pub fn backend_notice(&self) -> Option<String> {
+        if let Some(e) = &self.backend_error {
+            return Some(e.clone());
+        }
         self.soloist.as_ref().and_then(|s| s.notice())
+    }
+
+    fn no_player(&self) -> anyhow::Error {
+        match &self.backend_error {
+            Some(e) => anyhow::anyhow!("{}", e),
+            None => anyhow::anyhow!("Player no inicializado"),
+        }
     }
 
     /// Obtener estado actual
@@ -667,7 +685,7 @@ impl PlayerManager {
 
     /// Verificar si hay una sesión activa
     pub fn is_connected(&self) -> bool {
-        self.connected && (self.player.is_some() || self.soloist.is_some())
+        self.connected
     }
 }
 
@@ -695,6 +713,16 @@ mod tests {
         let config = crate::config::Config::default();
         let player = PlayerManager::new(&config).unwrap();
         assert_eq!(player.state(), PlayerState::Stopped);
+    }
+
+    #[test]
+    fn backend_error_is_reported_instead_of_generic_message() {
+        let config = crate::config::Config::default();
+        let mut player = PlayerManager::new(&config).unwrap();
+        player.backend_error = Some("Sin audio: no se pudo ejecutar Soloist ('soloist')".to_string());
+        assert_eq!(player.backend_notice().as_deref(), Some("Sin audio: no se pudo ejecutar Soloist ('soloist')"));
+        let err = player.play().unwrap_err().to_string();
+        assert!(err.starts_with("Sin audio"), "{}", err);
     }
 
     #[test]
