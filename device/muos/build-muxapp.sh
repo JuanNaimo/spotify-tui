@@ -47,8 +47,8 @@ rm -rf "$BUILD/stage"
 mkdir -p "$STAGE/bin" "$STAGE/glyph"
 cp "$BIN" "$STAGE/bin/spoty-tui"
 cp "$ROOT/device/muos/mux_launch.sh" "$STAGE/"
-cp "$ROOT/device/muos/spoty-tui.gptk" "$STAGE/"
 [ -f "$ROOT/device/muos/glyph/spoty-tui.png" ] && \
   cp "$ROOT/device/muos/glyph/spoty-tui.png" "$STAGE/glyph/" || true
+rm -f "$ROOT/spoty-tui-$VERSION.muxapp"
 (cd "$BUILD/stage" && zip -0 -r "$ROOT/spoty-tui-$VERSION.muxapp" spoty-tui) >/dev/null
 echo "OK: $ROOT/spoty-tui-$VERSION.muxapp"

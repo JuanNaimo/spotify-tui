@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 use crate::pixelart::{self, PixelArt, PixelArtWidget};
+use crate::gamepad::{self, PadEvent};
 use crate::lyrics::{self, LyricsResult};
 use crate::library::{self, PlaylistSummary, PlaylistsResult, RadioResult, TrackList, TrackListResult};
 use std::collections::HashMap;
@@ -105,6 +106,8 @@ impl Entry {
 
 const MAX_ARTISTS: usize = 3;
 const STATUS_TTL: Duration = Duration::from_secs(6);
+const PAD_REPEAT_DELAY: Duration = Duration::from_millis(350);
+const PAD_REPEAT: Duration = Duration::from_millis(110);
 const MAX_ALBUMS: usize = 5;
 const MAX_SHOWS: usize = 3;
 const MAX_EPISODES: usize = 5;
@@ -235,6 +238,9 @@ pub struct Tui {
     cover_rx: Option<mpsc::Receiver<(String, std::result::Result<image::DynamicImage, String>)>>,
     liked_rx: Option<mpsc::Receiver<TrackListResult>>,
     pending_credentials: Option<Credentials>,
+    ascii: bool,
+    pad_rx: Option<mpsc::Receiver<PadEvent>>,
+    pad_held: Option<(KeyCode, Instant)>,
 }
 
 /// Filas de letras del teclado en pantalla; debajo va la fila de acciones
@@ -267,6 +273,70 @@ fn osk_key_at(row: usize, col: usize) -> OskKey {
 }
 
 /// Teclado en pantalla: SPOTY_OSK=1/0 lo fuerza; si no, se activa solo en muOS
+fn ascii_enabled() -> bool {
+    match std::env::var("SPOTY_ASCII") {
+        Ok(v) => matches!(v.trim(), "1" | "true" | "yes"),
+        Err(_) => std::path::Path::new("/opt/muos").exists(),
+    }
+}
+
+fn ascii_char(c: char) -> char {
+    match c {
+        ' '..='~' => c,
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' => 'a',
+        'Á' | 'À' | 'Â' | 'Ä' | 'Ã' | 'Å' => 'A',
+        'é' | 'è' | 'ê' | 'ë' => 'e',
+        'É' | 'È' | 'Ê' | 'Ë' => 'E',
+        'í' | 'ì' | 'î' | 'ï' => 'i',
+        'Í' | 'Ì' | 'Î' | 'Ï' => 'I',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' => 'o',
+        'Ó' | 'Ò' | 'Ô' | 'Ö' | 'Õ' | 'Ø' => 'O',
+        'ú' | 'ù' | 'û' | 'ü' => 'u',
+        'Ú' | 'Ù' | 'Û' | 'Ü' => 'U',
+        'ñ' => 'n',
+        'Ñ' => 'N',
+        'ç' => 'c',
+        'Ç' => 'C',
+        'ý' | 'ÿ' => 'y',
+        '¿' => '?',
+        '¡' => '!',
+        '·' | '•' => '.',
+        '«' => '<',
+        '»' => '>',
+        '\u{a0}' => ' ',
+        '─' | '━' | '═' | '╌' | '┄' | '—' | '–' | '‐' | '−' => '-',
+        '│' | '┃' | '║' | '╎' | '┆' => '|',
+        '\u{2500}'..='\u{257f}' => '+',
+        '█' | '▉' | '▊' | '▋' | '▌' | '▍' | '▎' | '▏' | '▐' | '▀' | '▄' | '▓' | '▒' => '#',
+        '░' => '.',
+        '♪' | '♫' => '~',
+        '★' | '☆' => '*',
+        '◉' | '◎' | '●' | '○' => 'o',
+        '≡' => '=',
+        '▶' | '►' | '→' | '›' => '>',
+        '◀' | '◄' | '←' | '‹' => '<',
+        '↑' => '^',
+        '↓' => 'v',
+        '⏸' => '"',
+        '⏹' | '■' => '#',
+        '…' => '.',
+        '“' | '”' | '„' => '"',
+        '‘' | '’' => '\'',
+        _ => '?',
+    }
+}
+
+fn asciify(buf: &mut ratatui::buffer::Buffer) {
+    for cell in buf.content.iter_mut() {
+        let sym = cell.symbol();
+        if sym.is_ascii() {
+            continue;
+        }
+        let Some(c) = sym.chars().next() else { continue };
+        cell.set_symbol(&ascii_char(c).to_string());
+    }
+}
+
 fn osk_enabled() -> bool {
     match std::env::var("SPOTY_OSK") {
         Ok(v) => matches!(v.trim(), "1" | "true" | "yes"),
@@ -324,6 +394,9 @@ impl Tui {
             cover_rx: None,
             liked_rx: None,
             pending_credentials: None,
+            ascii: ascii_enabled(),
+            pad_rx: None,
+            pad_held: None,
         }
     }
 
@@ -400,13 +473,31 @@ impl Tui {
         // Crear guard que restaura la terminal en salida
         let _guard = RawModeGuard::new()?;
 
-        let backend = CrosstermBackend::new(io::stdout());
-        let mut terminal = Terminal::new(backend)?;
+        let out: Box<dyn io::Write> = if self.ascii {
+            Box::new(crate::ansi::AnsiDowngrade::new(io::stdout()))
+        } else {
+            Box::new(io::stdout())
+        };
+        let backend = CrosstermBackend::new(out);
+        let mut terminal = if self.ascii {
+            let (w, h) = terminal::size()?;
+            Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, w, h.saturating_sub(1))) },
+            )?
+        } else {
+            Terminal::new(backend)?
+        };
 
         // Limpiar pantalla
         terminal.clear()?;
 
-        let tick_rate = Duration::from_millis(100);
+        if let Some(path) = gamepad::device_path() {
+            let (tx, rx) = mpsc::channel();
+            gamepad::spawn(path, tx);
+            self.pad_rx = Some(rx);
+        }
+        let tick_rate = Duration::from_millis(if self.pad_rx.is_some() { 40 } else { 100 });
 
         if self.mode == TuiMode::Login {
             match self.pending_credentials.take() {
@@ -417,7 +508,13 @@ impl Tui {
 
         loop {
             // Renderizar
-            terminal.draw(|f| self.draw(f))?;
+            let ascii = self.ascii;
+            terminal.draw(|f| {
+                self.draw(f);
+                if ascii {
+                    asciify(f.buffer_mut());
+                }
+            })?;
 
             // Verificar eventos (única lectura, sin descartar nada)
             if event::poll(tick_rate)? {
@@ -435,10 +532,15 @@ impl Tui {
                     },
                     Event::Resize(width, height) => {
                         self.last_resize = Some(Instant::now());
-                        let _ = terminal.resize(Rect::new(0, 0, width, height));
+                        let rows = if self.ascii { height.saturating_sub(1) } else { height };
+                        let _ = terminal.resize(Rect::new(0, 0, width, rows));
                     }
                     _ => {}
                 }
+            }
+
+            if self.poll_gamepad() {
+                break;
             }
 
             // Credenciales de Spotify Connect / OAuth
@@ -596,7 +698,13 @@ impl Tui {
 
         // Barra de pestañas
         let tabs = Tabs::default()
-            .titles(vec!["Buscar", "Playlists", "Liked", "Cola", "Now Playing"])
+            .titles(
+                ["Buscar", "Playlists", "Liked", "Cola", "Now Playing"]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| if self.ascii && i == self.current_tab as usize { format!("[{}]", t) } else { t.to_string() })
+                    .collect::<Vec<_>>(),
+            )
             .select(self.current_tab.clone() as usize)
             .style(Style::default().fg(ratatui::prelude::Color::Cyan))
             .highlight_style(Style::default()
@@ -623,7 +731,23 @@ impl Tui {
                 .style(Style::default().fg(ratatui::prelude::Color::Yellow));
             frame.render_widget(status_widget, chunks[2]);
         }
-        let controls_widget = Paragraph::new(controls)
+        let controls_line = if self.ascii {
+            let key = Style::default().fg(ratatui::prelude::Color::LightGreen).add_modifier(Modifier::BOLD);
+            let dim = Style::default().fg(ratatui::prelude::Color::DarkGray);
+            let mut spans = Vec::new();
+            for (i, part) in controls.split(" · ").enumerate() {
+                if i > 0 {
+                    spans.push(ratatui::text::Span::styled(" | ", dim));
+                }
+                let (k, rest) = part.split_once(' ').unwrap_or((part, ""));
+                spans.push(ratatui::text::Span::styled(k.to_string(), key));
+                spans.push(ratatui::text::Span::styled(format!(" {}", rest), dim));
+            }
+            ratatui::text::Line::from(spans)
+        } else {
+            ratatui::text::Line::raw(controls)
+        };
+        let controls_widget = Paragraph::new(controls_line)
             .wrap(ratatui::widgets::Wrap { trim: true })
             .style(Style::default().fg(ratatui::prelude::Color::DarkGray));
         frame.render_widget(controls_widget, chunks[3]);
@@ -724,13 +848,21 @@ impl Tui {
 
         // Teclado en pantalla
         let normal = Style::default().fg(Color::White);
-        let selected = Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD);
-        let style_for = |row: usize, col: usize| if row == self.osk_row && col == self.osk_col { selected } else { normal };
+        let selected = if self.ascii {
+            Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(Color::Black).bg(Color::Yellow).add_modifier(Modifier::BOLD)
+        };
+        let is_sel = |row: usize, col: usize| row == self.osk_row && col == self.osk_col;
+        let style_for = |row: usize, col: usize| if is_sel(row, col) { selected } else { normal };
+        let key = |row: usize, col: usize, text: &str| {
+            if self.ascii && is_sel(row, col) { format!("[{}]", text) } else { format!(" {} ", text) }
+        };
         let mut lines: Vec<Line> = OSK_ROWS
             .iter()
             .enumerate()
             .map(|(r, chars)| {
-                Line::from(chars.chars().enumerate().map(|(c, ch)| Span::styled(format!(" {} ", ch), style_for(r, c))).collect::<Vec<_>>())
+                Line::from(chars.chars().enumerate().map(|(c, ch)| Span::styled(key(r, c, &ch.to_string()), style_for(r, c))).collect::<Vec<_>>())
             })
             .collect();
         let action_row = OSK_ROWS.len();
@@ -738,7 +870,7 @@ impl Tui {
             OSK_ACTIONS
                 .iter()
                 .enumerate()
-                .flat_map(|(c, (_, label))| [Span::styled(format!(" {} ", label), style_for(action_row, c)), Span::raw(" ")])
+                .flat_map(|(c, (_, label))| [Span::styled(key(action_row, c, label), style_for(action_row, c)), Span::raw(" ")])
                 .collect::<Vec<_>>(),
         ));
         let osk = Paragraph::new(lines).block(
@@ -853,7 +985,12 @@ impl Tui {
         }
         let list = List::new(items)
             .block(Block::default().borders(Borders::ALL).title(title))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+            .highlight_style(if self.ascii {
+                Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().add_modifier(Modifier::REVERSED)
+            })
+            .highlight_symbol(if self.ascii { ">" } else { "" });
         frame.render_stateful_widget(list, area, &mut list_state);
     }
 
@@ -900,7 +1037,7 @@ impl Tui {
         if cover_cols > 0 {
             let cover_area = Rect { height: (cover_cols / 2).min(cols[0].height), ..cols[0] };
             if let (Some(cover), Some((n, scale))) = (self.cover.as_mut(), pixelart::layout(cover_area)) {
-                frame.render_widget(PixelArtWidget { pixels: cover.grid(n), n, scale }, cover_area);
+                frame.render_widget(PixelArtWidget { pixels: cover.grid(n), n, scale, ascii: self.ascii }, cover_area);
             } else {
                 let placeholder = if track.as_ref().is_some_and(|t| !t.cover_url.is_empty()) { "Cargando portada..." } else { "♪" };
                 let widget = Paragraph::new(placeholder)
@@ -939,8 +1076,11 @@ impl Tui {
 
         let title = if track.title.is_empty() { track.uri.clone() } else { track.title.clone() };
         let mut info = vec![
-            Line::from(Span::styled(title, Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))),
-            Line::from(Span::styled(track.artist.clone(), Style::default().fg(Color::White))),
+            Line::from(Span::styled(
+                title,
+                Style::default().fg(if self.ascii { Color::White } else { Color::Cyan }).add_modifier(Modifier::BOLD),
+            )),
+            Line::from(Span::styled(track.artist.clone(), Style::default().fg(if self.ascii { Color::Cyan } else { Color::White }))),
         ];
         if !track.album.is_empty() {
             info.push(Line::from(Span::styled(track.album.clone(), Style::default().fg(Color::DarkGray))));
@@ -951,11 +1091,26 @@ impl Tui {
         let duration = track.duration_ms;
         let ratio = if duration > 0 { (position as f64 / duration as f64).clamp(0.0, 1.0) } else { 0.0 };
         let fmt = |ms: u32| format!("{}:{:02}", ms / 60_000, (ms / 1000) % 60);
-        let gauge = Gauge::default()
-            .ratio(ratio)
-            .label(format!("{} / {}", fmt(position), fmt(duration)))
-            .gauge_style(Style::default().fg(Color::Green).bg(Color::Black));
-        frame.render_widget(gauge, rows[1]);
+        let label = format!("{} / {}", fmt(position), fmt(duration));
+        if self.ascii {
+            let width = (rows[1].width as usize).saturating_sub(label.len() + 3);
+            let filled = ((ratio * width as f64).round() as usize).min(width);
+            let done = if filled == 0 { String::new() } else { format!("{}>", "=".repeat(filled - 1)) };
+            let bar = Line::from(vec![
+                Span::raw("["),
+                Span::styled(done, Style::default().fg(Color::LightGreen).add_modifier(Modifier::BOLD)),
+                Span::styled("-".repeat(width - filled), Style::default().fg(Color::DarkGray)),
+                Span::raw("] "),
+                Span::styled(label, Style::default().fg(Color::White)),
+            ]);
+            frame.render_widget(Paragraph::new(bar), rows[1]);
+        } else {
+            let gauge = Gauge::default()
+                .ratio(ratio)
+                .label(label)
+                .gauge_style(Style::default().fg(Color::Green).bg(Color::Black));
+            frame.render_widget(gauge, rows[1]);
+        }
 
         let state = match player.state() {
             crate::player::PlayerState::Playing => "▶ Reproduciendo",
@@ -1020,7 +1175,10 @@ impl Tui {
             .iter()
             .enumerate()
             .map(|(i, l)| {
-                let text = if l.text.is_empty() { "♪".to_string() } else { l.text.clone() };
+                let mut text = if l.text.is_empty() { "♪".to_string() } else { l.text.clone() };
+                if self.ascii {
+                    text = format!("{}{}", if current == Some(i) { "> " } else { "  " }, text);
+                }
                 let style = match current {
                     Some(c) if i == c => Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD),
                     Some(c) if i < c => Style::default().fg(Color::DarkGray),
@@ -1578,6 +1736,41 @@ impl Tui {
         }
     }
 
+    fn poll_gamepad(&mut self) -> bool {
+        let mut keys = Vec::new();
+        if let Some(rx) = &self.pad_rx {
+            for ev in rx.try_iter() {
+                match ev {
+                    PadEvent::Press(k) => {
+                        keys.push(k);
+                        if matches!(k, KeyCode::Up | KeyCode::Down | KeyCode::Left | KeyCode::Right) {
+                            self.pad_held = Some((k, Instant::now() + PAD_REPEAT_DELAY));
+                        }
+                    }
+                    PadEvent::Release(k) => {
+                        if self.pad_held.is_some_and(|(h, _)| h == k) {
+                            self.pad_held = None;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((k, at)) = self.pad_held {
+            if Instant::now() >= at {
+                keys.push(k);
+                self.pad_held = Some((k, Instant::now() + PAD_REPEAT));
+            }
+        }
+        for k in keys {
+            match self.handle_key(crossterm::event::KeyEvent::new(k, KeyModifiers::NONE)) {
+                Ok(true) => return true,
+                Ok(false) => {}
+                Err(e) => self.status = Some(format!("Error: {}", e)),
+            }
+        }
+        false
+    }
+
     fn expire_status(&mut self) {
         if self.status != self.status_seen {
             self.status_seen = self.status.clone();
@@ -1723,7 +1916,7 @@ impl Tui {
         Ok(false)
     }
 
-    /// Teclas con el teclado en pantalla (muOS: el joystick llega como flechas/teclas vía gptokeyb)
+    /// Teclas con el teclado en pantalla (muOS: el joystick llega como flechas/teclas)
     fn handle_osk_key(&mut self, key: crossterm::event::KeyEvent) -> Result<bool> {
         match key.code {
             KeyCode::Up | KeyCode::Down => {
@@ -1909,6 +2102,16 @@ mod tests {
         tui.search_input.push('t');
 
         assert_eq!(tui.search_input, "test");
+    }
+
+    #[test]
+    fn asciify_replaces_glyphs_and_accents() {
+        let area = Rect::new(0, 0, 12, 1);
+        let mut buf = ratatui::buffer::Buffer::empty(area);
+        buf.set_string(0, 0, "┌─♪ Ñandú▶★", Style::default());
+        asciify(&mut buf);
+        let text: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert_eq!(text, "+-~ Nandu>* ");
     }
 
     fn osk_tui() -> Tui {

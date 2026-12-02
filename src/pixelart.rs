@@ -51,6 +51,20 @@ pub struct PixelArtWidget<'a> {
     pub pixels: &'a [[u8; 3]],
     pub n: u32,
     pub scale: u16,
+    pub ascii: bool,
+}
+
+const RAMP: [char; 8] = [':', '-', '=', '+', '*', '#', '%', '@'];
+
+fn ascii_cell(px: [u8; 3]) -> Option<(char, Color)> {
+    let lum = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+    if lum < 20.0 {
+        return None;
+    }
+    let ch = RAMP[((lum / 32.0) as usize).min(RAMP.len() - 1)];
+    let max = px.iter().copied().max().unwrap_or(1).max(1) as u32;
+    let scale = |v: u8| (v as u32 * 255 / max) as u8;
+    Some((ch, Color::Rgb(scale(px[0]), scale(px[1]), scale(px[2]))))
 }
 
 impl Widget for PixelArtWidget<'_> {
@@ -64,11 +78,22 @@ impl Widget for PixelArtWidget<'_> {
             let col = (i as u16 % n) * 2 * self.scale;
             let row = (i as u16 / n) * self.scale;
             let color = Color::Rgb(px[0], px[1], px[2]);
+            let glyph = if self.ascii { ascii_cell(*px) } else { None };
             for dy in 0..self.scale {
                 for dx in 0..2 * self.scale {
                     let (x, y) = (x0 + col + dx, y0 + row + dy);
                     if x < area.right() && y < area.bottom() {
-                        buf[(x, y)].set_char(' ').set_bg(color);
+                        match (self.ascii, glyph) {
+                            (false, _) => {
+                                buf[(x, y)].set_char(' ').set_bg(color);
+                            }
+                            (true, Some((ch, fg))) => {
+                                buf[(x, y)].set_char(ch).set_fg(fg);
+                            }
+                            (true, None) => {
+                                buf[(x, y)].set_char(' ');
+                            }
+                        }
                     }
                 }
             }
@@ -103,8 +128,16 @@ mod tests {
         let pixels = vec![[255, 0, 0]; 36];
         let area = Rect::new(0, 0, 12, 6);
         let mut buf = Buffer::empty(area);
-        PixelArtWidget { pixels: &pixels, n: 6, scale: 1 }.render(area, &mut buf);
+        PixelArtWidget { pixels: &pixels, n: 6, scale: 1, ascii: false }.render(area, &mut buf);
         assert_eq!(buf[(0, 0)].bg, Color::Rgb(255, 0, 0));
         assert_eq!(buf[(11, 5)].bg, Color::Rgb(255, 0, 0));
+
+        let mut buf = Buffer::empty(area);
+        let mut mixed = vec![[255, 0, 0]; 36];
+        mixed[1] = [5, 5, 5];
+        PixelArtWidget { pixels: &mixed, n: 6, scale: 1, ascii: true }.render(area, &mut buf);
+        assert_eq!(buf[(0, 0)].symbol(), "=");
+        assert_eq!(buf[(0, 0)].fg, Color::Rgb(255, 0, 0));
+        assert_eq!(buf[(2, 0)].symbol(), " ");
     }
 }

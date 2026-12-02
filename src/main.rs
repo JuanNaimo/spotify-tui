@@ -1,4 +1,6 @@
+mod ansi;
 mod config;
+mod gamepad;
 mod auth;
 mod pixelart;
 mod player;
