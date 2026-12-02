@@ -7,7 +7,7 @@ use ratatui::widgets::Widget;
 
 pub const MAX_GRID: u32 = 16;
 const MIN_GRID: u32 = 6;
-const LEVELS: u32 = 5;
+const LEVELS: u32 = 8;
 
 pub struct PixelArt {
     source: DynamicImage,
@@ -86,7 +86,7 @@ mod tests {
         let img = DynamicImage::ImageRgb8(RgbImage::from_fn(64, 64, |x, _| Rgb([(x * 4) as u8, 100, 200])));
         let px = pixelate(&img, 8);
         assert_eq!(px.len(), 64);
-        let allowed = [0u8, 64, 128, 191, 255];
+        let allowed = [0u8, 36, 73, 109, 146, 182, 219, 255];
         assert!(px.iter().flatten().all(|v| allowed.contains(v)));
     }
 
