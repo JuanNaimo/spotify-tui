@@ -6,12 +6,6 @@ use librespot::core::cache::Cache;
 use librespot::core::config::SessionConfig;
 use librespot::core::session::Session;
 use librespot::core::spotify_uri::SpotifyUri;
-use librespot::playback::audio_backend;
-use librespot::playback::config::{Bitrate, AudioFormat, PlayerConfig};
-use librespot::playback::player::{Player, PlayerEvent, PlayerEventChannel};
-use std::io::Write;
-use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
 
 /// Estado actual del jugador
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -34,43 +28,14 @@ pub struct TrackInfo {
     pub album_uri: String,
 }
 
-/// Volumen compartido entre el reproductor y la TUI.
-/// El mixer consulta `attenuation_factor()` en cada chunk de audio.
-pub struct SharedVolume(Arc<AtomicU16>); // 0..=65535
-
-impl SharedVolume {
-    pub fn new(initial: u16) -> Self {
-        Self(Arc::new(AtomicU16::new(initial)))
-    }
-    pub fn set(&self, volume: u16) {
-        self.0.store(volume.clamp(0, 65535), Ordering::Relaxed);
-    }
-    pub fn get(&self) -> u16 {
-        self.0.load(Ordering::Relaxed)
-    }
-    pub fn getter(&self) -> VolumeGetterImpl {
-        VolumeGetterImpl(self.0.clone())
-    }
-}
-
-pub struct VolumeGetterImpl(Arc<AtomicU16>);
-impl librespot::playback::mixer::VolumeGetter for VolumeGetterImpl {
-    fn attenuation_factor(&self) -> f64 {
-        self.0.load(Ordering::Relaxed) as f64 / 65535.0
-    }
-}
-
-/// El jugador principal que maneja librespot
+/// El jugador principal que maneja Soloist
 pub struct PlayerManager {
-    connected: bool,
-    player: Option<Arc<Player>>,
-    event_rx: Option<std::sync::mpsc::Receiver<PlayerEvent>>,
     state: PlayerState,
     current_track: Option<TrackInfo>,
     /// Cola local: (uri, título, artista, duración)
     queue: Vec<TrackInfo>,
     queue_pos: usize,
-    volume: SharedVolume,
+    volume: u32,
     config: Config,
     /// Sesión de librespot (para pedir tokens de la Web API)
     session: Option<Session>,
@@ -89,14 +54,11 @@ impl PlayerManager {
     /// Crear nuevo PlayerManager
     pub fn new(config: &Config) -> Result<Self> {
         Ok(Self {
-            connected: false,
-            player: None,
-            event_rx: None,
             state: PlayerState::Stopped,
             current_track: None,
             queue: Vec::new(),
             queue_pos: 0,
-            volume: SharedVolume::new((config.initial_volume.min(100) as u16 * 655) .clamp(0, 65535)),
+            volume: config.initial_volume.min(100),
             config: config.clone(),
             session: None,
             soloist: None,
@@ -122,26 +84,14 @@ impl PlayerManager {
             device_id: crate::login::device_id(&self.config.device_name),
             ..SessionConfig::default()
         };
-        let alsa_device = self.config.alsa_device.clone();
-        let player_config = PlayerConfig {
-            bitrate: match self.config.bitrate {
-                96 => Bitrate::Bitrate96,
-                160 => Bitrate::Bitrate160,
-                _ => Bitrate::Bitrate320,
-            },
-            ..Default::default()
-        };
-
-        let use_soloist = self.config.soloist_bin.is_some() || self.config.soloist_api_key.is_some();
-        let (player_tx, player_rx) = std::sync::mpsc::channel::<Result<(Option<(Arc<Player>, PlayerEventChannel)>, Session)>>();
-        let vol_getter = self.volume.getter();
+        let (session_tx, session_rx) = std::sync::mpsc::channel::<Result<Session>>();
 
         // Crear un hilo dedicado con su propio runtime que vive mientras el proceso
         std::thread::spawn(move || {
             let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = player_tx.send(Err(anyhow::anyhow!(format!("Failed to build runtime: {}", e))));
+                    let _ = session_tx.send(Err(anyhow::anyhow!(format!("Failed to build runtime: {}", e))));
                     return;
                 }
             };
@@ -153,38 +103,11 @@ impl PlayerManager {
                 Ok(session)
             });
 
-            let session = match result {
-                Ok(s) => s,
-                Err(e) => {
-                    let _ = player_tx.send(Err(e));
-                    return;
-                }
-            };
-
-            if use_soloist {
-                let _ = player_tx.send(Ok((None, session)));
-                rt.block_on(std::future::pending::<()>());
+            let ok = result.is_ok();
+            let _ = session_tx.send(result);
+            if !ok {
                 return;
             }
-
-            let backend = match audio_backend::find(Some("alsa".to_string())) {
-                Some(b) => b,
-                None => {
-                    let _ = player_tx.send(Err(anyhow::anyhow!("backend ALSA no encontrado")));
-                    return;
-                }
-            };
-            let device: Option<String> = Some(alsa_device);
-
-            let player = Player::new(
-                player_config,
-                session.clone(),
-                Box::new(vol_getter),
-                move || backend(device, AudioFormat::default()),
-            );
-
-            let channel: PlayerEventChannel = player.get_player_event_channel();
-            let _ = player_tx.send(Ok((Some((player, channel)), session)));
 
             // Seguir corriendo el runtime: la sesión de librespot lanza sus tareas
             // (keepalive, mercury, búsquedas de la Web API) sobre este runtime y un
@@ -193,46 +116,18 @@ impl PlayerManager {
         });
 
         // Esperar el resultado del hilo
-        let (audio, session) = player_rx.recv()??;
+        let session = session_rx.recv()??;
         self.session = Some(session);
-        self.connected = true;
 
-        let Some((player, channel)) = audio else {
-            let bin = self.config.soloist_bin.clone().unwrap_or_else(|| "soloist".to_string());
-            let key = self.config.soloist_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
-            match Soloist::spawn(&bin, key, &self.config.device_name, cache_dir, self.volume_pct()) {
-                Ok(s) => self.soloist = Some(s),
-                Err(e) => {
-                    log::error!("Soloist: {:#}", e);
-                    self.backend_error = Some(format!("Sin audio: {:#}", e));
-                }
+        let bin = self.config.soloist_bin.clone().unwrap_or_else(|| "soloist".to_string());
+        let key = self.config.soloist_api_key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+        match Soloist::spawn(&bin, key, &self.config.device_name, cache_dir, self.volume) {
+            Ok(s) => self.soloist = Some(s),
+            Err(e) => {
+                log::error!("Soloist: {:#}", e);
+                self.backend_error = Some(format!("Sin audio: {:#}", e));
             }
-            return Ok(());
-        };
-
-        // Canal de eventos del player (posiciones, cambios de pista)
-        let (event_tx, event_rx) = std::sync::mpsc::channel::<PlayerEvent>();
-        std::thread::spawn(move || {
-            let mut channel = channel;
-            let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                Ok(rt) => rt,
-                Err(_) => return,
-            };
-            rt.block_on(async move {
-                loop {
-                    match channel.recv().await {
-                        Some(ev) => {
-                            if event_tx.send(ev).is_err() {
-                                break;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-            });
-        });
-        self.event_rx = Some(event_rx);
-        self.player = Some(player);
+        }
         Ok(())
     }
 
@@ -248,10 +143,7 @@ impl PlayerManager {
     }
 
     pub fn play_context(&mut self, uri: &str) -> Result<()> {
-        let s = self
-            .soloist
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("reproducir álbumes y artistas requiere Soloist"))?;
+        let s = self.soloist()?;
         SpotifyUri::from_uri(uri).map_err(|e| anyhow::anyhow!("URI inválido: {}", e))?;
         s.ready()?;
         s.play(Some(uri));
@@ -269,32 +161,14 @@ impl PlayerManager {
 
     /// Reproducir una pista por URI, con metadata opcional conocida
     pub fn play_uri(&mut self, uri: &str, title: Option<String>, artist: Option<String>, duration_ms: u32) -> Result<()> {
-        if self.soloist.is_some() {
-            self.set_queue(vec![TrackInfo {
-                uri: uri.to_string(),
-                title: title.unwrap_or_default(),
-                artist: artist.unwrap_or_default(),
-                duration_ms,
-                ..Default::default()
-            }]);
-            return self.play_from_queue(0);
-        }
-        let player = self
-            .player
-            .as_ref()
-            .ok_or_else(|| self.no_player())?;
-        let info = TrackInfo {
+        self.set_queue(vec![TrackInfo {
             uri: uri.to_string(),
             title: title.unwrap_or_default(),
             artist: artist.unwrap_or_default(),
             duration_ms,
             ..Default::default()
-        };
-        let spotify_uri = self.uri_of(&info)?;
-        player.load(spotify_uri, true, 0);
-        self.state = PlayerState::Playing;
-        self.current_track = Some(info);
-        Ok(())
+        }]);
+        self.play_from_queue(0)
     }
 
     /// Poner cola local para next/prev
@@ -305,34 +179,19 @@ impl PlayerManager {
     }
 
     fn play_from_queue(&mut self, pos: usize) -> Result<()> {
-        if let Some(soloist) = &self.soloist {
-            let info = self.queue.get(pos).cloned().ok_or_else(|| anyhow::anyhow!("Fin de la cola"))?;
-            self.uri_of(&info)?;
-            soloist.ready()?;
-            soloist.play(Some(&info.uri));
-            if pos == self.queue_pos + 1 {
-                self.queued_ahead = self.queued_ahead.saturating_sub(1);
-            } else if pos != self.queue_pos {
-                self.queued_ahead = 0;
-            }
-            self.expected_uri = Some(info.uri.clone());
-            self.seen_expected = false;
-            self.last_position = 0;
-            self.queue_pos = pos;
-            self.state = PlayerState::Playing;
-            self.current_track = Some(info);
-            return Ok(());
+        let info = self.queue.get(pos).cloned().ok_or_else(|| anyhow::anyhow!("Fin de la cola"))?;
+        self.uri_of(&info)?;
+        let soloist = self.soloist()?;
+        soloist.ready()?;
+        soloist.play(Some(&info.uri));
+        if pos == self.queue_pos + 1 {
+            self.queued_ahead = self.queued_ahead.saturating_sub(1);
+        } else if pos != self.queue_pos {
+            self.queued_ahead = 0;
         }
-        let player = self
-            .player
-            .as_ref()
-            .ok_or_else(|| self.no_player())?;
-        if pos >= self.queue.len() {
-            anyhow::bail!("Fin de la cola");
-        }
-        let info = self.queue[pos].clone();
-        let spotify_uri = self.uri_of(&info)?;
-        player.load(spotify_uri, true, 0);
+        self.expected_uri = Some(info.uri.clone());
+        self.seen_expected = false;
+        self.last_position = 0;
         self.queue_pos = pos;
         self.state = PlayerState::Playing;
         self.current_track = Some(info);
@@ -341,32 +200,18 @@ impl PlayerManager {
 
     /// Reproducir/Reanudar
     pub fn play(&mut self) -> Result<()> {
-        if let Some(s) = &self.soloist {
-            s.ready()?;
-            s.play(None);
-            self.state = PlayerState::Playing;
-            return Ok(());
-        }
-        self.player
-            .as_ref()
-            .ok_or_else(|| self.no_player())?
-            .play();
+        let s = self.soloist()?;
+        s.ready()?;
+        s.play(None);
         self.state = PlayerState::Playing;
         Ok(())
     }
 
     /// Pausar
     pub fn pause(&mut self) -> Result<()> {
-        if let Some(s) = &self.soloist {
-            s.ready()?;
-            s.pause();
-            self.state = PlayerState::Paused;
-            return Ok(());
-        }
-        self.player
-            .as_ref()
-            .ok_or_else(|| self.no_player())?
-            .pause();
+        let s = self.soloist()?;
+        s.ready()?;
+        s.pause();
         self.state = PlayerState::Paused;
         Ok(())
     }
@@ -382,12 +227,11 @@ impl PlayerManager {
 
     /// Pista siguiente
     pub fn next(&mut self) -> Result<()> {
-        if let Some(s) = &self.soloist {
-            if self.expected_uri.is_none() || self.queue_pos + 1 >= self.queue.len() {
-                s.ready()?;
-                s.skip_next();
-                return Ok(());
-            }
+        if self.expected_uri.is_none() || self.queue_pos + 1 >= self.queue.len() {
+            let s = self.soloist()?;
+            s.ready()?;
+            s.skip_next();
+            return Ok(());
         }
         self.play_from_queue(self.queue_pos + 1)
     }
@@ -395,92 +239,51 @@ impl PlayerManager {
     /// Pista anterior
     pub fn prev(&mut self) -> Result<Option<String>> {
         const FIRST: &str = "Es el primer tema de la lista: no hay anterior";
-        if let Some(s) = &self.soloist {
-            s.ready()?;
-            if self.position() > 3000 {
+        let s = self.soloist()?;
+        s.ready()?;
+        if self.position() > 3000 {
+            s.seek(0);
+            return Ok(Some("Desde el principio · p de nuevo para el anterior".to_string()));
+        }
+        if !self.local_queue_active() {
+            if s.state().has_previous == Some(false) {
                 s.seek(0);
-                return Ok(Some("Desde el principio · p de nuevo para el anterior".to_string()));
+                return Ok(Some(FIRST.to_string()));
             }
-            if !self.local_queue_active() {
-                if s.state().has_previous == Some(false) {
-                    s.seek(0);
-                    return Ok(Some(FIRST.to_string()));
-                }
-                s.skip_prev();
-                return Ok(None);
-            }
+            s.skip_prev();
+            return Ok(None);
         }
         if self.queue_pos > 0 {
             self.play_from_queue(self.queue_pos - 1)?;
             Ok(None)
         } else {
-            if let Some(s) = &self.soloist {
-                s.seek(0);
-            }
+            s.seek(0);
             Ok(Some(FIRST.to_string()))
         }
     }
 
-    /// Ajustar volumen (0-65535)
-    pub fn set_volume(&mut self, volume: u16) -> Result<()> {
-        if let Some(s) = &self.soloist {
-            s.ready()?;
-        }
-        self.volume.set(volume);
-        if let Some(s) = &self.soloist {
-            s.set_volume(self.volume_pct());
-        }
-        Ok(())
-    }
-
     /// Volumen en escala 0-100
     pub fn set_volume_pct(&mut self, pct: u32) -> Result<()> {
-        self.set_volume((pct.min(100) * 655) as u16)
+        let pct = pct.min(100);
+        let s = self.soloist()?;
+        s.ready()?;
+        s.set_volume(pct);
+        self.volume = pct;
+        Ok(())
     }
 
     /// Buscar (seek) en la pista (ms)
     pub fn seek(&mut self, position_ms: u32) -> Result<()> {
-        if let Some(s) = &self.soloist {
-            s.ready()?;
-            s.seek(position_ms);
-            return Ok(());
-        }
-        self.player
-            .as_ref()
-            .ok_or_else(|| self.no_player())?
-            .seek(position_ms);
+        let s = self.soloist()?;
+        s.ready()?;
+        s.seek(position_ms);
         Ok(())
     }
 
     /// Procesar eventos pendientes del player (llamar en el loop de la TUI)
     pub fn poll_events(&mut self) {
         self.check_session();
-        if self.soloist.is_some() {
-            self.poll_soloist();
-            return;
-        }
-        let Some(rx) = self.event_rx.take() else { return };
-        for ev in rx.try_iter() {
-            match ev {
-                PlayerEvent::Playing { track_id, .. } => {
-                    self.state = PlayerState::Playing;
-                    if let Some(info) = &mut self.current_track {
-                        info.uri = track_id.to_uri().unwrap_or_default();
-                    }
-                }
-                PlayerEvent::Paused { .. } => self.state = PlayerState::Paused,
-                PlayerEvent::Stopped { .. } | PlayerEvent::EndOfTrack { .. } => {
-                    // Avanzar a la siguiente pista de la cola local
-                    if self.queue_pos + 1 < self.queue.len() {
-                        let _ = self.play_from_queue(self.queue_pos + 1);
-                    } else {
-                        self.state = PlayerState::Stopped;
-                    }
-                }
-                _ => {}
-            }
-        }
-        self.event_rx = Some(rx);
+        self.poll_soloist();
     }
 
     fn poll_soloist(&mut self) {
@@ -495,7 +298,7 @@ impl PlayerManager {
             _ => self.state,
         };
         if let Some(v) = st.volume {
-            self.volume.set((v.min(100) * 655) as u16);
+            self.volume = v.min(100);
         }
         let stale = self.expected_uri.as_deref().is_some_and(|e| !self.seen_expected && st.uri != e);
         if !st.uri.is_empty() && !stale {
@@ -623,7 +426,7 @@ impl PlayerManager {
     }
 
     pub fn toggle_shuffle(&mut self) -> Result<()> {
-        let s = self.soloist.as_ref().ok_or_else(|| anyhow::anyhow!("shuffle requiere Soloist"))?;
+        let s = self.soloist()?;
         s.ready()?;
         s.set_shuffle(!s.state().shuffle);
         Ok(())
@@ -635,7 +438,7 @@ impl PlayerManager {
             "context" => "track",
             _ => "off",
         };
-        let s = self.soloist.as_ref().ok_or_else(|| anyhow::anyhow!("repetir requiere Soloist"))?;
+        let s = self.soloist()?;
         s.ready()?;
         s.set_repeat(next);
         Ok(())
@@ -686,7 +489,7 @@ impl PlayerManager {
             self.queued_ahead += 1;
             return Ok(());
         }
-        let s = self.soloist.as_ref().ok_or_else(|| anyhow::anyhow!("la cola requiere Soloist"))?;
+        let s = self.soloist()?;
         if !track.uri.starts_with("spotify:track:") {
             anyhow::bail!("solo se pueden encolar temas");
         }
@@ -711,7 +514,7 @@ impl PlayerManager {
         if self.local_queue_active() {
             return self.play_from_queue(self.queue_pos + 1 + index);
         }
-        let s = self.soloist.as_ref().ok_or_else(|| anyhow::anyhow!("la cola requiere Soloist"))?;
+        let s = self.soloist()?;
         s.ready()?;
         for _ in 0..=index {
             s.skip_next();
@@ -726,11 +529,11 @@ impl PlayerManager {
         self.soloist.as_ref().and_then(|s| s.notice())
     }
 
-    fn no_player(&self) -> anyhow::Error {
-        match &self.backend_error {
+    fn soloist(&self) -> Result<&Soloist> {
+        self.soloist.as_ref().ok_or_else(|| match &self.backend_error {
             Some(e) => anyhow::anyhow!("{}", e),
-            None => anyhow::anyhow!("Player no inicializado"),
-        }
+            None => anyhow::anyhow!("Soloist no está corriendo"),
+        })
     }
 
     /// Obtener estado actual
@@ -740,33 +543,17 @@ impl PlayerManager {
 
     /// Obtener volumen actual (0-100)
     pub fn volume_pct(&self) -> u32 {
-        (self.volume.get() / 655) as u32
+        self.volume
     }
 
     /// Posición actual en ms: estimada a partir de eventos recibidos
     pub fn position(&self) -> u32 {
-        if let Some(s) = &self.soloist {
-            return s.state().position_now();
-        }
-        0 // estimación no crítica para la TUI v0.1
-    }
-
-    /// Duración total en ms
-    pub fn duration(&self) -> u32 {
-        self.current_track
-            .as_ref()
-            .map(|t| t.duration_ms)
-            .unwrap_or(0)
+        self.soloist.as_ref().map(|s| s.state().position_now()).unwrap_or(0)
     }
 
     /// Obtener información de la pista actual
     pub fn current_track(&self) -> Option<&TrackInfo> {
         self.current_track.as_ref()
-    }
-
-    /// Verificar si hay una sesión activa
-    pub fn is_connected(&self) -> bool {
-        self.connected
     }
 }
 
@@ -776,15 +563,6 @@ fn make_cache(dir: &std::path::Path) -> Result<Cache> {
 
 fn finished_in_place(status: &str, pos: u32, last_position: u32, duration: u32) -> bool {
     status == "paused" && pos < 1000 && last_position.saturating_add(5000) >= duration
-}
-
-impl Drop for PlayerManager {
-    fn drop(&mut self) {
-        if let Some(player) = self.player.take() {
-            player.stop();
-        }
-        let _ = std::io::stdout().flush();
-    }
 }
 
 #[cfg(test)]
@@ -843,10 +621,11 @@ mod tests {
         let config = crate::config::Config::default();
         let mut player = PlayerManager::new(&config).unwrap();
 
-        player.set_volume_pct(150).unwrap();
-        assert_eq!(player.volume_pct(), 100);
+        assert_eq!(player.volume_pct(), 50);
+        assert!(player.set_volume_pct(0).is_err());
+        assert_eq!(player.volume_pct(), 50);
 
-        player.set_volume_pct(0).unwrap();
-        assert_eq!(player.volume_pct(), 0);
+        let loud = crate::config::Config { initial_volume: 150, ..Default::default() };
+        assert_eq!(PlayerManager::new(&loud).unwrap().volume_pct(), 100);
     }
 }

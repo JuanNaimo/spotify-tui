@@ -33,15 +33,6 @@ impl RawModeGuard {
         execute!(io::stdout(), EnterAlternateScreen, EnableMouseCapture)?;
         Ok(RawModeGuard { terminal_restored: false })
     }
-
-    pub fn disable(&mut self) -> Result<()> {
-        if !self.terminal_restored {
-            execute!(io::stdout(), LeaveAlternateScreen, DisableMouseCapture)?;
-            terminal::disable_raw_mode()?;
-            self.terminal_restored = true;
-        }
-        Ok(())
-    }
 }
 
 impl Drop for RawModeGuard {
@@ -583,10 +574,8 @@ impl Tui {
                 if let Ok(result) = rx.try_recv() {
                     self.login_rx = None;
                     match result {
-                        Ok(mut player) => {
+                        Ok(player) => {
                             self.login_in_progress = false;
-                            let vol = (self.config.initial_volume.min(100) * 655) as u16;
-                            let _ = player.set_volume(vol);
                             self.player = Some(player);
                             self.mode = TuiMode::Main;
                             self.status = Some("Conectado".to_string());

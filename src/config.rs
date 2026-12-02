@@ -6,16 +6,13 @@ use std::path::PathBuf;
 
 /// Configuración de la aplicación spoty-tui
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Config {
     pub device_name: String,
-    pub bitrate: u32,
-    pub alsa_device: String,
     pub initial_volume: u32,
     pub client_id: Option<String>,
     pub client_secret: Option<String>,
-    #[serde(default)]
     pub soloist_bin: Option<String>,
-    #[serde(default)]
     pub soloist_api_key: Option<String>,
 }
 
@@ -23,9 +20,6 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             device_name: "spoty-tui".to_string(),
-            bitrate: 320,
-            // Leer SPOTY_ALSA_DEVICE si está seteado, sino "default"
-            alsa_device: env::var("SPOTY_ALSA_DEVICE").unwrap_or_else(|_| "default".to_string()),
             initial_volume: 50,
             client_id: None,
             client_secret: None,
@@ -48,11 +42,6 @@ pub fn config_dir() -> Result<PathBuf> {
         fs::create_dir_all(&path)?;
         Ok(path)
     }
-}
-
-/// Ruta al archivo de credenciales (para librespot FileCache)
-pub fn credentials_path() -> Result<PathBuf> {
-    Ok(config_dir()?.join("credentials.json"))
 }
 
 /// Ruta al archivo de configuración
@@ -93,8 +82,6 @@ mod tests {
     fn test_config_default() {
         let config = Config::default();
         assert_eq!(config.device_name, "spoty-tui");
-        assert_eq!(config.bitrate, 320);
-        assert_eq!(config.alsa_device, "default");
         assert_eq!(config.initial_volume, 50);
         assert!(config.client_id.is_none());
         assert!(config.client_secret.is_none());
@@ -104,8 +91,6 @@ mod tests {
     fn test_config_serialization() {
         let config = Config {
             device_name: "test-device".to_string(),
-            bitrate: 256,
-            alsa_device: "hw:0,0".to_string(),
             initial_volume: 75,
             client_id: Some("client123".to_string()),
             client_secret: Some("secret456".to_string()),
@@ -117,7 +102,6 @@ mod tests {
         let parsed: Config = serde_json::from_str(&json).unwrap();
         
         assert_eq!(parsed.device_name, "test-device");
-        assert_eq!(parsed.bitrate, 256);
         assert_eq!(parsed.initial_volume, 75);
         assert_eq!(parsed.client_id, Some("client123".to_string()));
         assert_eq!(parsed.client_secret, Some("secret456".to_string()));

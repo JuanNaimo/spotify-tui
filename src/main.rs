@@ -76,8 +76,6 @@ async fn main() -> Result<()> {
         info!("Sin credenciales cacheadas: la TUI mostrará la pantalla de login");
     }
 
-    info!("Audio configurado en dispositivo: {}", config.alsa_device);
-
     // Crear cliente API
     // La búsqueda usa el token de la sesión de librespot; client_id/secret es opcional
     let api = api::SpotifyClient::new(&config);

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-librespot = { version = "0.8", default-features = false, features = ["alsa-backend", "rustls-tls-webpki-roots", "with-libmdns"] }
+librespot = { version = "0.8", default-features = false, features = ["rustls-tls-webpki-roots", "with-libmdns"] }
 tokio = { version = "1", features = ["full"] }
 crossterm = "0.29"
 ratatui = "0.29"

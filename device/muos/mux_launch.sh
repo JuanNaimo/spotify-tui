@@ -11,7 +11,6 @@ APP_DIR="${1:-$(cd "$(dirname "$0")" && pwd)}"
 BIN="$APP_DIR/bin/spoty-tui"
 
 export SPOTY_CONFIG_DIR="$APP_DIR/data"
-export SPOTY_ALSA_DEVICE="${SPOTY_ALSA_DEVICE:-default}"
 export SPOTY_OSK=1  # teclado en pantalla para buscar con el joystick
 export SPOTY_ASCII=1
 mkdir -p "$SPOTY_CONFIG_DIR"

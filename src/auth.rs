@@ -40,13 +40,6 @@ impl AuthManager {
     pub fn username(&self) -> Option<&str> {
         self.username.as_deref()
     }
-
-    /// Verificar si el usuario tiene cuenta Premium (verificación simple)
-    pub fn is_premium(&self) -> bool {
-        // Nota: en producción esto requeriría una llamada a la API de Spotify
-        // Por ahora, asumimos que si tiene credenciales, tiene Premium
-        self.username.is_some()
-    }
 }
 
 impl Default for AuthManager {
