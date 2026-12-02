@@ -104,6 +104,7 @@ impl Entry {
 }
 
 const MAX_ARTISTS: usize = 3;
+const STATUS_TTL: Duration = Duration::from_secs(6);
 const MAX_ALBUMS: usize = 5;
 const MAX_SHOWS: usize = 3;
 const MAX_EPISODES: usize = 5;
@@ -218,6 +219,8 @@ pub struct Tui {
     playlists_rx: Option<mpsc::Receiver<PlaylistsResult>>,
     tracklist_rx: Option<(Tab, mpsc::Receiver<TrackListResult>)>,
     radio_rx: Option<mpsc::Receiver<RadioResult>>,
+    status_seen: Option<String>,
+    status_since: Instant,
     /// Teclado en pantalla (muOS, sin teclado físico)
     osk: bool,
     osk_row: usize,
@@ -306,6 +309,8 @@ impl Tui {
             playlists_rx: None,
             tracklist_rx: None,
             radio_rx: None,
+            status_seen: None,
+            status_since: Instant::now(),
             osk: osk_enabled(),
             osk_row: 0,
             osk_col: 0,
@@ -534,6 +539,7 @@ impl Tui {
                 }
             }
             self.update_queue_view();
+            self.expire_status();
 
             if let Some(rx) = &self.artist_rx {
                 match rx.try_recv() {
@@ -1572,6 +1578,26 @@ impl Tui {
         }
     }
 
+    fn expire_status(&mut self) {
+        if self.status != self.status_seen {
+            self.status_seen = self.status.clone();
+            self.status_since = Instant::now();
+        } else if self.status.is_some() && self.status_since.elapsed() >= STATUS_TTL && !self.busy() {
+            self.status = None;
+            self.status_seen = None;
+        }
+    }
+
+    fn busy(&self) -> bool {
+        self.search_rx.is_some()
+            || self.artist_rx.is_some()
+            || self.radio_rx.is_some()
+            || self.playlists_rx.is_some()
+            || self.tracklist_rx.is_some()
+            || self.liked_rx.is_some()
+            || self.login_in_progress
+    }
+
     fn update_queue_view(&mut self) {
         if self.current_tab != Tab::Queue {
             return;
@@ -2096,4 +2122,17 @@ mod tests {
         assert!(matches!(&tui.entries[0], Entry::QueueItem { index: 0, track } if track.name == "x"));
     }
 
+    #[test]
+    fn status_expires_after_ttl() {
+        let mut tui = osk_tui();
+        tui.status = Some("▶ Motivos - Los del Fuego".into());
+        tui.expire_status();
+        assert!(tui.status.is_some());
+        tui.status_since = Instant::now() - STATUS_TTL;
+        tui.expire_status();
+        assert!(tui.status.is_none());
+        tui.status = Some("otro".into());
+        tui.expire_status();
+        assert_eq!(tui.status.as_deref(), Some("otro"));
+    }
 }
